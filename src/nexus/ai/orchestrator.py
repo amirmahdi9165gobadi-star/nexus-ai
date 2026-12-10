@@ -1,152 +1,115 @@
-"""Core AI orchestration loop connecting LLM, tools, permissions, and memory."""
-
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+import logging
 from typing import Any
-
-from nexus.ai.base import AIProvider, ToolCall
+from google.genai import types
+from nexus.ai.gemini_provider import GeminiProvider
 from nexus.memory.store import MemoryStore
-from nexus.security.permissions import PermissionLevel, PermissionManager
 from nexus.tools.registry import ToolRegistry
 
-ConfirmCallback = Callable[[str, dict[str, Any]], Awaitable[bool]]
-
-DEFAULT_SYSTEM_INSTRUCTION = (
-    "You are NEXUS AI, a helpful local desktop assistant for Windows. "
-    "Use the available tools accurately when the user asks to inspect the screen, "
-    "manage windows, or launch applications. Be concise and clear."
-)
+logger = logging.getLogger("nexus.ai.orchestrator")
 
 
-@dataclass(slots=True)
-class OrchestratorResult:
-    """Result returned after completing an orchestrator turn."""
-
-    reply: str
-    tool_events: list[dict[str, Any]] = field(default_factory=list)
-
-
-class Orchestrator:
-    """Executes multi-step reasoning and tool-calling turns."""
-
+class AIOrchestrator:
     def __init__(
         self,
-        provider: AIProvider,
-        registry: ToolRegistry,
-        permissions: PermissionManager,
+        provider: GeminiProvider,
+        tool_registry: ToolRegistry,
         memory: MemoryStore,
-        system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION,
-        max_iterations: int = 8,
+        max_iterations: int = 6,
     ) -> None:
         self.provider = provider
-        self.registry = registry
-        self.permissions = permissions
+        self.tool_registry = tool_registry
         self.memory = memory
-        self.system_instruction = system_instruction
         self.max_iterations = max_iterations
 
-    async def handle_message(
-        self,
-        user_message: str,
-        session_id: str = "default",
-        confirm_callback: ConfirmCallback | None = None,
-    ) -> OrchestratorResult:
-        """Process a user message, run any required tool calls, and store history."""
-        self.memory.add_message(session_id=session_id, role="user", content=user_message)
-
-        history = self.memory.get_recent_messages(session_id=session_id, limit=20)
-        messages: list[dict[str, Any]] = [
-            {"role": item["role"], "content": item["content"]} for item in history
-        ]
-
-        tool_schemas = self.registry.get_schemas()
-        tool_events: list[dict[str, Any]] = []
-
-        for _ in range(self.max_iterations):
-            response = await self.provider.generate(
-                messages=messages,
-                tools=tool_schemas or None,
-                system_instruction=self.system_instruction,
-            )
-
-            if not response.tool_calls:
-                reply = response.text or "Done."
-                self.memory.add_message(session_id=session_id, role="assistant", content=reply)
-                return OrchestratorResult(reply=reply, tool_events=tool_events)
-
-            model_parts: list[dict[str, Any]] = []
-            if response.text:
-                model_parts.append({"text": response.text})
-            for tc in response.tool_calls:
-                model_parts.append(
-                    {"function_call": {"name": tc.name, "args": tc.arguments}}
+    def _build_initial_contents(self, user_message: str) -> list[types.Content]:
+        contents: list[types.Content] = []
+        for msg in self.memory.get_recent_messages(limit=16):
+            if msg.role in ("user", "assistant"):
+                role = "user" if msg.role == "user" else "model"
+                contents.append(
+                    types.Content(role=role, parts=[types.Part.from_text(text=msg.content)])
                 )
-            messages.append({"role": "model", "parts": model_parts})
 
-            response_parts: list[dict[str, Any]] = []
-            for tc in response.tool_calls:
-                event = await self._execute_tool_call(tc, confirm_callback)
-                tool_events.append(event)
+        contents.append(
+            types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
+        )
+        return contents
+
+    async def process_message(self, user_message: str) -> dict[str, Any]:
+        cleaned_prompt = user_message.strip()
+        if not cleaned_prompt:
+            return {"reply": "", "tools_used": []}
+
+        contents = self._build_initial_contents(cleaned_prompt)
+        self.memory.add_message("user", cleaned_prompt)
+
+        declarations = self.tool_registry.get_gemini_declarations()
+        tools_used: list[str] = []
+
+        for step in range(self.max_iterations):
+            response = await self.provider.generate_turn(contents, declarations)
+
+            if not response.candidates or not response.candidates[0].content:
+                fallback = "پاسخی از مدل دریافت نشد."
+                self.memory.add_message("assistant", fallback)
+                return {"reply": fallback, "tools_used": tools_used}
+
+            model_content = response.candidates[0].content
+            contents.append(model_content)
+
+            function_calls = [
+                part.function_call
+                for part in (model_content.parts or [])
+                if part.function_call is not None
+            ]
+
+            if not function_calls:
+                final_text = response.text or "انجام شد."
+                self.memory.add_message("assistant", final_text)
+                return {"reply": final_text, "tools_used": tools_used}
+
+            response_parts: list[types.Part] = []
+            pending_images: list[types.Part] = []
+
+            for fc in function_calls:
+                tool_name = fc.name or ""
+                args = dict(fc.args) if fc.args else {}
+                tools_used.append(tool_name)
+
+                result = await self.tool_registry.execute_tool(tool_name, args)
                 response_parts.append(
-                    {
-                        "function_response": {
-                            "name": tc.name,
-                            "response": event["result"],
-                        }
-                    }
+                    types.Part.from_function_response(
+                        name=tool_name,
+                        response={
+                            "success": result.success,
+                            "output": result.output,
+                            "data": result.data,
+                        },
+                    )
                 )
-            messages.append({"role": "user", "parts": response_parts})
 
-        fallback = "Reached maximum tool-calling iterations without a final response."
-        self.memory.add_message(session_id=session_id, role="assistant", content=fallback)
-        return OrchestratorResult(reply=fallback, tool_events=tool_events)
+                if result.success and result.image_base64:
+                    pending_images.append(
+                        self.provider.build_image_part(
+                            result.image_base64,
+                            result.image_mime_type or "image/jpeg",
+                        )
+                    )
 
-    async def _execute_tool_call(
-        self,
-        tool_call: ToolCall,
-        confirm_callback: ConfirmCallback | None,
-    ) -> dict[str, Any]:
-        """Validate permissions and execute a single tool call."""
-        tool = self.registry.get(tool_call.name)
-        if tool is None:
-            return {
-                "tool": tool_call.name,
-                "arguments": tool_call.arguments,
-                "status": "error",
-                "result": {"success": False, "error": f"Unknown tool: {tool_call.name}"},
-            }
+            contents.append(types.Content(role="user", parts=response_parts))
+            if pending_images:
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(text="این تصویر نتیجه اجرای ابزار است، آن را بررسی کن:"),
+                            *pending_images,
+                        ],
+                    )
+                )
 
-        level = self.permissions.check(tool_call.name)
-        if level == PermissionLevel.DENY:
-            return {
-                "tool": tool_call.name,
-                "arguments": tool_call.arguments,
-                "status": "denied",
-                "result": {"success": False, "error": f"Permission denied for {tool_call.name}"},
-            }
-
-        if level == PermissionLevel.ASK:
-            approved = True
-            if confirm_callback is not None:
-                approved = await confirm_callback(tool_call.name, tool_call.arguments)
-            if not approved:
-                return {
-                    "tool": tool_call.name,
-                    "arguments": tool_call.arguments,
-                    "status": "cancelled",
-                    "result": {"success": False, "error": "User declined tool execution."},
-                }
-
-        result = await self.registry.execute(tool_call.name, **tool_call.arguments)
-        return {
-            "tool": tool_call.name,
-            "arguments": tool_call.arguments,
-            "status": "ok" if result.success else "error",
-            "result": {
-                "success": result.success,
-                "data": result.data,
-                "error": result.error,
-            },
-        }
+        limit_msg = "تعداد مراحل اجرای ابزارها به حداکثر مجاز رسید."
+        self.memory.add_message("assistant", limit_msg)
+        return {"reply": limit_msg, "tools_used": tools_used}
