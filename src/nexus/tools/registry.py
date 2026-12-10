@@ -1,24 +1,36 @@
-"""Central registry for discovering and executing tools."""
+from __future__ import annotations
 
+import logging
 from typing import Any
-
 from nexus.security.permissions import PermissionManager
 from nexus.tools.apps import LaunchAppTool
 from nexus.tools.base import BaseTool, ToolResult
 from nexus.tools.screen import CaptureScreenTool
-from nexus.tools.windows import FocusWindowTool, ListWindowsTool
+from nexus.tools.windows import CloseWindowTool, FocusWindowTool, ListWindowsTool
+
+logger = logging.getLogger("nexus.tools.registry")
 
 
 class ToolRegistry:
-    """Stores registered tools and enforces permission checks on execution."""
-
-    def __init__(self, permissions: PermissionManager | None = None) -> None:
+    def __init__(self, permission_manager: PermissionManager) -> None:
+        self.permission_manager = permission_manager
         self._tools: dict[str, BaseTool] = {}
-        self.permissions = permissions or PermissionManager(default_require_confirmation=False)
+        self._register_defaults()
+
+    def _register_defaults(self) -> None:
+        default_tools: list[BaseTool] = [
+            LaunchAppTool(),
+            ListWindowsTool(),
+            FocusWindowTool(),
+            CloseWindowTool(),
+            CaptureScreenTool(),
+        ]
+        for tool in default_tools:
+            self.register(tool)
 
     def register(self, tool: BaseTool) -> None:
         if not tool.name:
-            raise ValueError("Tool must define a non-empty name.")
+            raise ValueError("ابزار باید دارای نام معتبر باشد.")
         self._tools[tool.name] = tool
 
     def get(self, name: str) -> BaseTool | None:
@@ -27,33 +39,25 @@ class ToolRegistry:
     def list_tools(self) -> list[BaseTool]:
         return list(self._tools.values())
 
-    def get_schemas(self) -> list[dict[str, Any]]:
-        return [tool.to_schema() for tool in self._tools.values()]
+    def get_gemini_declarations(self) -> list[dict[str, Any]]:
+        return [tool.to_gemini_declaration() for tool in self._tools.values()]
 
-    async def execute(self, name: str, **kwargs: Any) -> ToolResult:
+    async def execute_tool(self, name: str, arguments: dict[str, Any] | None = None) -> ToolResult:
         tool = self.get(name)
         if tool is None:
-            return ToolResult(success=False, error=f"Unknown tool: {name}")
+            return ToolResult(success=False, output=f"ابزاری با نام '{name}' یافت نشد.")
 
-        allowed = await self.permissions.authorize(
-            tool.name,
-            kwargs,
-            requires_confirmation=tool.requires_confirmation,
+        args = arguments or {}
+        allowed = await self.permission_manager.authorize(
+            tool_name=tool.name,
+            description=tool.description,
+            arguments=args,
         )
         if not allowed:
             return ToolResult(
                 success=False,
-                error=f"Execution of '{name}' was denied by permission policy.",
+                output=f"اجرای ابزار '{tool.name}' توسط کاربر یا سیاست امنیتی رد شد.",
             )
 
-        return await tool.execute(**kwargs)
-
-
-def create_default_registry(permissions: PermissionManager | None = None) -> ToolRegistry:
-    """Create a ToolRegistry pre-populated with built-in Windows tools."""
-    registry = ToolRegistry(permissions=permissions)
-    registry.register(LaunchAppTool())
-    registry.register(ListWindowsTool())
-    registry.register(FocusWindowTool())
-    registry.register(CaptureScreenTool())
-    return registry
+        logger.info("در حال اجرای ابزار '%s' با آرگومان‌های %s", name, args)
+        return await tool.execute(**args)
