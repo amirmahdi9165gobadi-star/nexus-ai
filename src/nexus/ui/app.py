@@ -1,152 +1,219 @@
 from __future__ import annotations
 
-import httpx
-from PySide6.QtCore import Qt
+import asyncio
+import logging
+import threading
+from pathlib import Path
+from PySide6.QtCore import QObject, QThread, QUrl, Signal
+from PySide6.QtGui import QAction
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QComboBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
-    QMessageBox,
+    QMenu,
     QPushButton,
-    QTextEdit,
+    QStyle,
+    QSystemTrayIcon,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
+from nexus.ai.orchestrator import AIOrchestrator
+from nexus.integrations.stt import SpeechToTextEngine
+from nexus.integrations.tts import TextToSpeechEngine
+from nexus.security.permissions import PermissionRequest
+from nexus.security.vault import SecretVault
+from nexus.ui.dialogs import ApiKeyDialog, PermissionConfirmDialog
 
-from nexus.ui.dialogs import ConsentDialog, SettingsDialog
+logger = logging.getLogger("nexus.ui.app")
 
-API_BASE_URL = "http://127.0.0.1:8765"
 
-TRANSLATIONS = {
-    "en": {
-        "title": "NEXUS AI",
-        "placeholder": "Type a command or message...",
-        "send": "Send",
-        "settings": "Settings",
-        "language": "Language:",
-        "error": "Connection Error",
-    },
-    "fa": {
-        "title": "نکسوس هوش مصنوعی",
-        "placeholder": "دستور یا پیام خود را بنویسید...",
-        "send": "ارسال",
-        "settings": "تنظیمات",
-        "language": "زبان:",
-        "error": "خطای اتصال",
-    },
-    "tr": {
-        "title": "NEXUS AI",
-        "placeholder": "Bir komut veya mesaj yazın...",
-        "send": "Gönder",
-        "settings": "Ayarlar",
-        "language": "Dil:",
-        "error": "Bağlantı Hatası",
-    },
-}
+class AsyncWorker(QThread):
+    finished_with_result = Signal(object)
+    failed_with_error = Signal(str)
+
+    def __init__(self, coro_fn, *args, **kwargs) -> None:
+        super().__init__()
+        self.coro_fn = coro_fn
+        self.args = args
+        self.kwargs = kwargs
+
+    def run(self) -> None:
+        try:
+            result = asyncio.run(self.coro_fn(*self.args, **self.kwargs))
+            self.finished_with_result.emit(result)
+        except Exception as exc:
+            self.failed_with_error.emit(str(exc))
+
+
+class PermissionBridge(QObject):
+    request_approval = Signal(object, object)
+
+    def __init__(self, parent_widget: QWidget) -> None:
+        super().__init__(parent_widget)
+        self.parent_widget = parent_widget
+        self.request_approval.connect(self._show_dialog)
+
+    def _show_dialog(self, request: PermissionRequest, result_holder: dict) -> None:
+        dialog = PermissionConfirmDialog(request, self.parent_widget)
+        result_holder["approved"] = dialog.exec() == PermissionConfirmDialog.DialogCode.Accepted
+        result_holder["event"].set()
+
+    async def ask_user(self, request: PermissionRequest) -> bool:
+        done_event = threading.Event()
+        holder = {"approved": False, "event": done_event}
+        self.request_approval.emit(request, holder)
+        await asyncio.to_thread(done_event.wait)
+        return bool(holder["approved"])
 
 
 class NexusMainWindow(QMainWindow):
-    def __init__(self, api_base_url: str = API_BASE_URL) -> None:
+    def __init__(
+        self,
+        orchestrator: AIOrchestrator,
+        stt: SpeechToTextEngine,
+        tts: TextToSpeechEngine,
+        vault: SecretVault,
+    ) -> None:
         super().__init__()
-        self.api_base_url = api_base_url.rstrip("/")
-        self.current_lang = "en"
-        self.client = httpx.Client(base_url=self.api_base_url, timeout=30.0)
+        self.orchestrator = orchestrator
+        self.stt = stt
+        self.tts = tts
+        self.vault = vault
+        self._workers: list[AsyncWorker] = []
 
-        self.setMinimumSize(720, 520)
+        self.setWindowTitle("NEXUS AI — دستیار هوشمند دسکتاپ")
+        self.resize(520, 640)
+        self._setup_ui()
+        self._setup_audio()
+        self._setup_tray()
+
+    def _setup_ui(self) -> None:
         central = QWidget(self)
         self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
+        layout = QVBoxLayout(central)
 
         top_bar = QHBoxLayout()
-        self.lang_label = QLabel()
-        self.lang_combo = QComboBox()
-        self.lang_combo.addItem("English", "en")
-        self.lang_combo.addItem("فارسی", "fa")
-        self.lang_combo.addItem("Türkçe", "tr")
-        self.lang_combo.currentIndexChanged.connect(self._on_language_changed)
-
-        self.settings_btn = QPushButton()
-        self.settings_btn.clicked.connect(self._open_settings)
-
-        top_bar.addWidget(self.lang_label)
-        top_bar.addWidget(self.lang_combo)
+        self.status_label = QLabel("آماده")
+        self.status_label.setStyleSheet("color: #16a34a; font-weight: bold;")
+        key_btn = QPushButton("تنظیم کلید API")
+        key_btn.clicked.connect(self._open_api_key_dialog)
+        top_bar.addWidget(self.status_label)
         top_bar.addStretch()
-        top_bar.addWidget(self.settings_btn)
-        root_layout.addLayout(top_bar)
+        top_bar.addWidget(key_btn)
+        layout.addLayout(top_bar)
 
-        self.chat_view = QTextEdit()
-        self.chat_view.setReadOnly(True)
-        root_layout.addWidget(self.chat_view)
+        self.chat_view = QTextBrowser()
+        self.chat_view.setOpenExternalLinks(True)
+        self.chat_view.setStyleSheet("font-size: 13px; padding: 8px; background: #18181b; color: #f4f4f5;")
+        layout.addWidget(self.chat_view)
 
-        input_bar = QHBoxLayout()
-        self.input_field = QLineEdit()
-        self.input_field.returnPressed.connect(self._send_message)
-        self.send_btn = QPushButton()
-        self.send_btn.clicked.connect(self._send_message)
-        input_bar.addWidget(self.input_field)
-        input_bar.addWidget(self.send_btn)
-        root_layout.addLayout(input_bar)
+        input_row = QHBoxLayout()
+        self.input_box = QLineEdit()
+        self.input_box.setPlaceholderText("دستور یا سوال خود را بنویسید (فارسی / Türkçe / English)...")
+        self.input_box.returnPressed.connect(self._on_send_clicked)
 
-        self._apply_language("en")
+        self.mic_btn = QPushButton("🎤 صدا")
+        self.mic_btn.clicked.connect(self._on_voice_clicked)
 
-    def _on_language_changed(self) -> None:
-        lang = self.lang_combo.currentData()
-        if lang:
-            self._apply_language(lang)
+        self.send_btn = QPushButton("ارسال")
+        self.send_btn.setStyleSheet("background-color: #2563eb; color: white; font-weight: bold; padding: 6px 14px;")
+        self.send_btn.clicked.connect(self._on_send_clicked)
 
-    def _apply_language(self, lang: str) -> None:
-        self.current_lang = lang if lang in TRANSLATIONS else "en"
-        strings = TRANSLATIONS[self.current_lang]
-        direction = (
-            Qt.LayoutDirection.RightToLeft
-            if self.current_lang == "fa"
-            else Qt.LayoutDirection.LeftToRight
+        input_row.addWidget(self.input_box)
+        input_row.addWidget(self.mic_btn)
+        input_row.addWidget(self.send_btn)
+        layout.addLayout(input_row)
+
+    def _setup_audio(self) -> None:
+        self.audio_output = QAudioOutput(self)
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.audio_output)
+
+    def _setup_tray(self) -> None:
+        self.tray_icon = QSystemTrayIcon(
+            self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon),
+            self,
         )
-        self.setLayoutDirection(direction)
-        self.setWindowTitle(strings["title"])
-        self.lang_label.setText(strings["language"])
-        self.input_field.setPlaceholderText(strings["placeholder"])
-        self.send_btn.setText(strings["send"])
-        self.settings_btn.setText(strings["settings"])
+        menu = QMenu()
+        show_action = QAction("نمایش پنجره NEXUS", self)
+        show_action.triggered.connect(self.showNormal)
+        quit_action = QAction("خروج کامل", self)
+        quit_action.triggered.connect(self.close)
+        menu.addAction(show_action)
+        menu.addAction(quit_action)
+        self.tray_icon.setContextMenu(menu)
+        self.tray_icon.show()
 
-    def _send_message(self) -> None:
-        text = self.input_field.text().strip()
-        if not text:
+    def _append_chat(self, sender: str, text: str) -> None:
+        self.chat_view.append(f"<b>{sender}:</b> {text}<br>")
+
+    def _set_busy(self, busy: bool, status_text: str = "آماده") -> None:
+        self.send_btn.setEnabled(not busy)
+        self.mic_btn.setEnabled(not busy)
+        self.input_box.setEnabled(not busy)
+        self.status_label.setText(status_text)
+        self.status_label.setStyleSheet(
+            "color: #eab308; font-weight: bold;" if busy else "color: #16a34a; font-weight: bold;"
+        )
+
+    def _open_api_key_dialog(self) -> None:
+        dlg = ApiKeyDialog(self.vault, self)
+        dlg.exec()
+
+    def _on_send_clicked(self) -> None:
+        prompt = self.input_box.text().strip()
+        if not prompt:
             return
-        self.input_field.clear()
-        self.chat_view.append(f"You: {text}")
-        try:
-            resp = self.client.post("/chat", json={"message": text, "language": self.current_lang})
-            resp.raise_for_status()
-            data = resp.json()
-            if data.get("requires_consent"):
-                dialog = ConsentDialog(
-                    action=data.get("action", "Sensitive Operation"),
-                    details=data.get("details", ""),
-                    parent=self,
-                )
-                if dialog.exec():
-                    confirm_resp = self.client.post(
-                        "/confirm",
-                        json={"token": data.get("consent_token"), "approved": True},
-                    )
-                    confirm_resp.raise_for_status()
-                    data = confirm_resp.json()
-                else:
-                    self.chat_view.append("NEXUS: Action cancelled by user.")
-                    return
-            reply = data.get("reply", "")
-            if reply:
-                self.chat_view.append(f"NEXUS: {reply}")
-        except Exception as exc:
-            QMessageBox.warning(self, TRANSLATIONS[self.current_lang]["error"], str(exc))
+        self.input_box.clear()
+        self._append_chat("شما", prompt)
+        self._run_ai_prompt(prompt, speak_reply=False)
 
-    def _open_settings(self) -> None:
-        dialog = SettingsDialog(api_base_url=self.api_base_url, parent=self)
-        dialog.exec()
+    def _on_voice_clicked(self) -> None:
+        self._set_busy(True, "در حال گوش دادن (۵ ثانیه)...")
+        worker = AsyncWorker(self.stt.listen_and_transcribe, duration_seconds=5.0)
+        worker.finished_with_result.connect(self._on_voice_transcribed)
+        worker.failed_with_error.connect(self._on_worker_error)
+        self._workers.append(worker)
+        worker.start()
 
-    def closeEvent(self, event) -> None:
-        self.client.close()
-        super().closeEvent(event)
+    def _on_voice_transcribed(self, result: tuple[str, str]) -> None:
+        text, _lang = result
+        if not text:
+            self._set_busy(False, "صدایی شنیده نشد")
+            return
+        self._append_chat("شما (صوتی)", text)
+        self._run_ai_prompt(text, speak_reply=True)
+
+    def _run_ai_prompt(self, prompt: str, speak_reply: bool) -> None:
+        self._set_busy(True, "در حال پردازش...")
+        worker = AsyncWorker(self.orchestrator.process_message, prompt)
+        worker.finished_with_result.connect(lambda res: self._on_ai_replied(res, speak_reply))
+        worker.failed_with_error.connect(self._on_worker_error)
+        self._workers.append(worker)
+        worker.start()
+
+    def _on_ai_replied(self, result: dict, speak_reply: bool) -> None:
+        reply = result.get("reply", "")
+        tools = result.get("tools_used", [])
+        if tools:
+            self._append_chat("ابزارهای اجراشده", ", ".join(tools))
+        self._append_chat("NEXUS", reply)
+        self._set_busy(False, "آماده")
+
+        if speak_reply and reply:
+            tts_worker = AsyncWorker(self.tts.synthesize_to_file, reply)
+            tts_worker.finished_with_result.connect(self._play_audio_file)
+            self._workers.append(tts_worker)
+            tts_worker.start()
+
+    def _play_audio_file(self, audio_path: Path | None) -> None:
+        if audio_path and audio_path.exists():
+            self.player.setSource(QUrl.fromLocalFile(str(audio_path)))
+            self.player.play()
+
+    def _on_worker_error(self, error_msg: str) -> None:
+        self._append_chat("خطا", error_msg)
+        self._set_busy(False, "خطا رخ داد")
