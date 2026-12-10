@@ -1,83 +1,92 @@
-"""Modal dialogs for API key entry and tool execution confirmation."""
-
 from __future__ import annotations
 
 import json
-from typing import Any
-
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
-    QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
+    QPushButton,
     QTextEdit,
     QVBoxLayout,
-    QWidget,
 )
+from nexus.security.permissions import PermissionRequest
+from nexus.security.vault import SecretVault
 
 
 class ApiKeyDialog(QDialog):
-    """Dialog prompting the user to enter or update their Gemini API key."""
-
-    def __init__(self, current_key: str = "", parent: QWidget | None = None) -> None:
+    def __init__(self, vault: SecretVault, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("NEXUS AI — Gemini API Key")
-        self.setMinimumWidth(400)
+        self.vault = vault
+        self.setWindowTitle("تنظیم کلید Gemini API - NEXUS AI")
+        self.setMinimumWidth(440)
 
         layout = QVBoxLayout(self)
-        form = QFormLayout()
 
-        self._input = QLineEdit(self)
-        self._input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._input.setPlaceholderText("AIza...")
-        if current_key:
-            self._input.setText(current_key)
+        title = QLabel("برای فعال‌سازی دستیار NEXUS AI، کلید Google Gemini API خود را وارد کنید:")
+        title.setWordWrap(True)
+        layout.addWidget(title)
 
-        form.addRow("Gemini API Key:", self._input)
-        layout.addLayout(form)
+        self.key_input = QLineEdit()
+        self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_input.setPlaceholderText("AIzaSy...")
+        layout.addWidget(self.key_input)
+
+        note = QLabel("کلید شما به صورت رمزنگاری‌شده در Windows Credential Locker ذخیره می‌شود.")
+        note.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(note)
 
         buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-            parent=self,
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def get_api_key(self) -> str:
-        """Return the trimmed API key entered by the user."""
-        return self._input.text().strip()
+    def _on_save(self) -> None:
+        raw_key = self.key_input.text().strip()
+        try:
+            self.vault.set_gemini_api_key(raw_key)
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "کلید نامعتبر", str(exc))
 
 
-class ToolConfirmDialog(QDialog):
-    """Dialog asking the user to approve or deny a tool invocation."""
-
-    def __init__(
-        self,
-        tool_name: str,
-        arguments: dict[str, Any],
-        parent: QWidget | None = None,
-    ) -> None:
+class PermissionConfirmDialog(QDialog):
+    def __init__(self, request: PermissionRequest, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("NEXUS AI — Confirm Tool Action")
+        self.setWindowTitle("تایید دسترسی امنیتی - NEXUS AI")
         self.setMinimumWidth(420)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
         layout = QVBoxLayout(self)
-        header = QLabel(f"Allow NEXUS AI to execute tool <b>{tool_name}</b>?", self)
-        header.setWordWrap(True)
+
+        header = QLabel(f"دستیار درخواست اجرای ابزار «{request.tool_name}» را دارد:")
+        header.setStyleSheet("font-weight: bold; font-size: 13px;")
         layout.addWidget(header)
 
-        args_view = QTextEdit(self)
-        args_view.setReadOnly(True)
-        args_view.setPlainText(json.dumps(arguments, indent=2, ensure_ascii=False))
-        args_view.setMaximumHeight(160)
-        layout.addWidget(args_view)
+        desc = QLabel(request.description)
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No,
-            parent=self,
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        if request.arguments:
+            args_box = QTextEdit()
+            args_box.setReadOnly(True)
+            args_box.setMaximumHeight(90)
+            args_box.setPlainText(json.dumps(request.arguments, indent=2, ensure_ascii=False))
+            layout.addWidget(args_box)
+
+        btn_layout = QHBoxLayout()
+        deny_btn = QPushButton("رد کردن (Deny)")
+        allow_btn = QPushButton("اجازه اجرا (Allow)")
+        allow_btn.setStyleSheet("background-color: #2563eb; color: white; font-weight: bold; padding: 6px 14px;")
+
+        deny_btn.clicked.connect(self.reject)
+        allow_btn.clicked.connect(self.accept)
+
+        btn_layout.addWidget(deny_btn)
+        btn_layout.addWidget(allow_btn)
+        layout.addLayout(btn_layout)
