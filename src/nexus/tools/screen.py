@@ -1,46 +1,59 @@
-"""Screen capture tool using mss and Pillow."""
+from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import logging
 from typing import Any
-
 import mss
 from PIL import Image
-
 from nexus.tools.base import BaseTool, ToolResult
+
+logger = logging.getLogger("nexus.tools.screen")
 
 
 class CaptureScreenTool(BaseTool):
-    """Captures the primary monitor screenshot and returns base64-encoded PNG."""
-
     name = "capture_screen"
-    description = "Capture a screenshot of the current desktop screen."
-    requires_confirmation = False
+    description = "گرفتن اسکرین‌شات از صفحه نمایش فعلی کاربر برای تحلیل محتوای روی صفحه."
+    requires_confirmation = True
     parameters_schema = {
         "type": "object",
         "properties": {
-            "monitor": {
+            "monitor_index": {
                 "type": "integer",
-                "description": "Monitor index (1 for primary).",
+                "description": "شماره مانیتور (1 برای مانیتور اصلی، 0 برای همه مانیتورها).",
+                "default": 1,
             }
         },
     }
 
-    async def execute(self, monitor: int = 1, **kwargs: Any) -> ToolResult:
+    @staticmethod
+    def _grab_and_encode(monitor_index: int) -> tuple[str, int, int]:
+        with mss.mss() as sct:
+            idx = monitor_index if 0 <= monitor_index < len(sct.monitors) else 1
+            raw = sct.grab(sct.monitors[idx])
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+
+            max_width = 1600
+            if img.width > max_width:
+                ratio = max_width / img.width
+                new_size = (max_width, int(img.height * ratio))
+                img = img.resize(new_size, Image.Resampling.LANCZOS)
+
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=82, optimize=True)
+            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+            return encoded, img.width, img.height
+
+    async def execute(self, monitor_index: int = 1, **kwargs: Any) -> ToolResult:
         try:
-            with mss.mss() as sct:
-                monitors = sct.monitors
-                if monitor < 1 or monitor >= len(monitors):
-                    monitor = 1
-                raw = sct.grab(monitors[monitor])
-                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            b64_img, width, height = await asyncio.to_thread(self._grab_and_encode, monitor_index)
             return ToolResult(
                 success=True,
-                output=f"Captured screen ({raw.width}x{raw.height}).",
-                data={"width": raw.width, "height": raw.height, "image_base64": encoded},
+                output=f"اسکرین‌شات صفحه با ابعاد {width}x{height} گرفته شد.",
+                image_base64=b64_img,
+                image_mime_type="image/jpeg",
             )
         except Exception as exc:
-            return ToolResult(success=False, error=f"Screen capture failed: {exc}")
+            logger.error("خطا در گرفتن اسکرین‌شات: %s", exc)
+            return ToolResult(success=False, output=f"گرفتن اسکرین‌شات ناموفق بود: {exc}")
