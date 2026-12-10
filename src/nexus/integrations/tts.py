@@ -1,37 +1,46 @@
-"""Neural Text-to-Speech integration using edge-tts."""
-
 from __future__ import annotations
 
+import logging
+import re
 import tempfile
 from pathlib import Path
+import edge_tts
+
+logger = logging.getLogger("nexus.integrations.tts")
 
 
-class TextToSpeech:
-    """Synthesizes speech audio from text using Microsoft Edge TTS."""
+class TextToSpeechEngine:
+    def __init__(self, voices: dict[str, str] | None = None) -> None:
+        self.voices = voices or {
+            "fa": "fa-IR-DilaraNeural",
+            "tr": "tr-TR-EmelNeural",
+            "en": "en-US-AriaNeural",
+        }
 
-    def __init__(self, voice: str = "en-US-AriaNeural", rate: str = "+0%") -> None:
-        self.voice = voice
-        self.rate = rate
+    @staticmethod
+    def detect_language(text: str) -> str:
+        if re.search(r"[\u0600-\u06FF]", text):
+            return "fa"
+        if re.search(r"[ğüşöçıİĞÜŞÖÇ]", text):
+            return "tr"
+        return "en"
 
-    async def synthesize_to_file(
-        self,
-        text: str,
-        output_path: str | Path | None = None,
-    ) -> Path:
-        """Generate an MP3 audio file from the given text and return its Path."""
-        if not text.strip():
-            raise ValueError("Cannot synthesize empty text.")
+    async def synthesize_to_file(self, text: str, language: str | None = None) -> Path | None:
+        cleaned = text.strip()
+        if not cleaned:
+            return None
 
-        import edge_tts
+        lang = language or self.detect_language(cleaned)
+        voice = self.voices.get(lang, self.voices["en"])
 
-        if output_path is None:
-            tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
+        try:
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+            output_path = Path(tmp.name)
             tmp.close()
-            target = Path(tmp.name)
-        else:
-            target = Path(output_path)
-            target.parent.mkdir(parents=True, exist_ok=True)
 
-        communicate = edge_tts.Communicate(text=text, voice=self.voice, rate=self.rate)
-        await communicate.save(str(target))
-        return target
+            communicate = edge_tts.Communicate(cleaned, voice)
+            await communicate.save(str(output_path))
+            return output_path
+        except Exception as exc:
+            logger.error("خطا در تولید صدای TTS: %s", exc)
+            return None
