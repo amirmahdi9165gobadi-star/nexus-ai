@@ -1,40 +1,59 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
-from PyInstaller.utils.hooks import collect_submodules
+block_cipher = None
 
-hidden_imports = (
-    collect_submodules("uvicorn")
-    + collect_submodules("fastapi")
-    + collect_submodules("pydantic")
-    + collect_submodules("faster_whisper")
-    + collect_submodules("edge_tts")
-    + [
-        "keyring.backends.Windows",
-        "pygetwindow",
-        "mss",
-        "google.genai",
-    ]
-)
+datas = []
+binaries = []
+hiddenimports = [
+    "uvicorn.logging",
+    "uvicorn.loops",
+    "uvicorn.loops.auto",
+    "uvicorn.protocols",
+    "uvicorn.protocols.http",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.websockets",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.lifespan",
+    "uvicorn.lifespan.on",
+    "keyring.backends.Windows",
+    "pygetwindow",
+    "mss",
+    "edge_tts",
+]
+
+for pkg in ("faster_whisper", "ctranslate2", "google.genai"):
+    try:
+        p_datas, p_bins, p_hidden = collect_all(pkg)
+        datas += p_datas
+        binaries += p_bins
+        hiddenimports += p_hidden
+    except Exception:
+        hiddenimports += collect_submodules(pkg)
 
 a = Analysis(
     ["src/nexus/main.py"],
     pathex=["src"],
-    binaries=[],
-    datas=[],
-    hiddenimports=hidden_imports,
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=["tkinter", "matplotlib"],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
+    cipher=block_cipher,
     noarchive=False,
-    optimize=0,
 )
-pyz = PYZ(a.pure)
+
+pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
     pyz,
     a.scripts,
     a.binaries,
+    a.zipfiles,
     a.datas,
     [],
     name="NexusAI",
