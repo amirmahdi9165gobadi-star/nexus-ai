@@ -1,32 +1,30 @@
-"""Local Speech-to-Text integration using faster-whisper and sounddevice."""
-
 from __future__ import annotations
 
 import asyncio
-import tempfile
-import wave
-from pathlib import Path
-from typing import Any
+import logging
+import numpy as np
+import sounddevice as sd
+from faster_whisper import WhisperModel
+
+logger = logging.getLogger("nexus.integrations.stt")
 
 
-class SpeechToText:
-    """Transcribes microphone audio or WAV files using faster-whisper."""
-
+class SpeechToTextEngine:
     def __init__(
         self,
         model_size: str = "base",
-        device: str = "auto",
+        device: str = "cpu",
         compute_type: str = "int8",
     ) -> None:
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
-        self._model: Any = None
+        self._model: WhisperModel | None = None
+        self.sample_rate = 16000
 
-    def _load_model(self) -> Any:
+    def _get_model(self) -> WhisperModel:
         if self._model is None:
-            from faster_whisper import WhisperModel
-
+            logger.info("در حال بارگذاری مدل Whisper (%s)...", self.model_size)
             self._model = WhisperModel(
                 self.model_size,
                 device=self.device,
@@ -34,46 +32,39 @@ class SpeechToText:
             )
         return self._model
 
-    async def transcribe_file(self, audio_path: str | Path, language: str | None = None) -> str:
-        """Transcribe an audio file asynchronously and return the recognized text."""
-        path = Path(audio_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Audio file not found: {path}")
+    def _record_audio_sync(self, duration_seconds: float) -> np.ndarray:
+        frames = int(duration_seconds * self.sample_rate)
+        recording = sd.rec(
+            frames,
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="float32",
+        )
+        sd.wait()
+        return recording.flatten()
 
-        def _run() -> str:
-            model = self._load_model()
-            segments, _ = model.transcribe(str(path), language=language, beam_size=5)
-            return " ".join(seg.text.strip() for seg in segments).strip()
+    def _transcribe_sync(self, audio: np.ndarray, language: str | None = None) -> tuple[str, str]:
+        model = self._get_model()
+        segments, info = model.transcribe(
+            audio,
+            language=language,
+            beam_size=5,
+            vad_filter=True,
+        )
+        text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
+        detected_lang = info.language or "en"
+        return text, detected_lang
 
-        return await asyncio.to_thread(_run)
-
-    async def record_and_transcribe(
+    async def listen_and_transcribe(
         self,
         duration_seconds: float = 5.0,
-        sample_rate: int = 16000,
         language: str | None = None,
-    ) -> str:
-        """Record audio from the default microphone and transcribe it."""
-        import numpy as np
-        import sounddevice as sd
-
-        def _record() -> bytes:
-            frames = int(duration_seconds * sample_rate)
-            audio = sd.rec(frames, samplerate=sample_rate, channels=1, dtype="int16")
-            sd.wait()
-            return np.asarray(audio, dtype=np.int16).tobytes()
-
-        pcm_bytes = await asyncio.to_thread(_record)
-
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp_path = Path(tmp.name)
-
+    ) -> tuple[str, str]:
         try:
-            with wave.open(str(tmp_path), "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(2)
-                wf.setframerate(sample_rate)
-                wf.writeframes(pcm_bytes)
-            return await self.transcribe_file(tmp_path, language=language)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+            audio = await asyncio.to_thread(self._record_audio_sync, duration_seconds)
+            if np.max(np.abs(audio)) < 0.005:
+                return "", "en"
+            return await asyncio.to_thread(self._transcribe_sync, audio, language)
+        except Exception as exc:
+            logger.error("خطا در ضبط یا تبدیل گفتار به متن: %s", exc)
+            raise RuntimeError(f"خطای میکروفون یا تبدیل صدا: {exc}") from exc
