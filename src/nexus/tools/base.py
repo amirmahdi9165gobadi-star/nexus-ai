@@ -1,4 +1,4 @@
-"""Base classes and schemas for NEXUS AI tools."""
+from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from typing import Any
@@ -6,20 +6,17 @@ from pydantic import BaseModel, Field
 
 
 class ToolResult(BaseModel):
-    """Standardized output returned by any tool execution."""
-
     success: bool
-    output: str = ""
+    output: str
     data: dict[str, Any] = Field(default_factory=dict)
-    error: str | None = None
+    image_base64: str | None = None
+    image_mime_type: str | None = None
 
 
 class BaseTool(ABC):
-    """Abstract base class that all NEXUS AI tools/plugins must implement."""
-
     name: str = ""
     description: str = ""
-    requires_confirmation: bool = False
+    requires_confirmation: bool = True
     parameters_schema: dict[str, Any] = {
         "type": "object",
         "properties": {},
@@ -27,10 +24,9 @@ class BaseTool(ABC):
 
     @abstractmethod
     async def execute(self, **kwargs: Any) -> ToolResult:
-        """Execute the tool with the provided keyword arguments."""
+        pass
 
-    def to_schema(self) -> dict[str, Any]:
-        """Return tool metadata formatted for LLM function declarations."""
+    def to_gemini_declaration(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "description": self.description,
