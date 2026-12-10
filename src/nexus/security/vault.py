@@ -1,32 +1,58 @@
-"""Secure credential storage using OS keyring."""
+from __future__ import annotations
 
+import logging
+import os
 import keyring
 from keyring.errors import KeyringError
 
+logger = logging.getLogger("nexus.security.vault")
+
+SERVICE_NAME = "NexusAI_Desktop_Assistant"
+GEMINI_KEY_ACCOUNT = "gemini_api_key"
+
+
+class SecretVaultError(Exception):
+    pass
+
 
 class SecretVault:
-    """Manages API keys and secrets securely via the system keyring."""
-
-    SERVICE_NAME = "nexus-ai"
-
     def __init__(self, service_name: str = SERVICE_NAME) -> None:
         self.service_name = service_name
 
-    def set_secret(self, key: str, value: str) -> None:
-        """Store a secret in the system keyring."""
-        keyring.set_password(self.service_name, key, value)
+    @staticmethod
+    def validate_gemini_key(api_key: str) -> bool:
+        cleaned = api_key.strip()
+        return len(cleaned) >= 20 and cleaned.startswith("AIza")
 
-    def get_secret(self, key: str) -> str | None:
-        """Retrieve a secret from the system keyring."""
+    def set_gemini_api_key(self, api_key: str) -> None:
+        cleaned = api_key.strip()
+        if not self.validate_gemini_key(cleaned):
+            raise ValueError("فرمت کلید Gemini API نامعتبر است (باید با AIza شروع شود).")
         try:
-            return keyring.get_password(self.service_name, key)
-        except KeyringError:
-            return None
+            keyring.set_password(self.service_name, GEMINI_KEY_ACCOUNT, cleaned)
+            logger.info("کلید Gemini API با موفقیت در Windows Credential Locker ذخیره شد.")
+        except KeyringError as exc:
+            logger.error("خطا در ذخیره کلید در keyring: %s", exc)
+            raise SecretVaultError(f"ذخیره کلید در سیستم ناموفق بود: {exc}") from exc
 
-    def delete_secret(self, key: str) -> bool:
-        """Delete a secret if it exists."""
+    def get_gemini_api_key(self) -> str | None:
         try:
-            keyring.delete_password(self.service_name, key)
+            stored = keyring.get_password(self.service_name, GEMINI_KEY_ACCOUNT)
+            if stored and stored.strip():
+                return stored.strip()
+        except KeyringError as exc:
+            logger.warning("خواندن از keyring با خطا مواجه شد، بررسی متغیر محیطی: %s", exc)
+
+        env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        return env_key if env_key else None
+
+    def delete_gemini_api_key(self) -> bool:
+        try:
+            keyring.delete_password(self.service_name, GEMINI_KEY_ACCOUNT)
+            logger.info("کلید Gemini API از مخزن امن حذف شد.")
             return True
         except KeyringError:
             return False
+
+    def has_gemini_api_key(self) -> bool:
+        return bool(self.get_gemini_api_key())
