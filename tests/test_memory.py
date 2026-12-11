@@ -1,32 +1,28 @@
-from __future__ import annotations
-
 from pathlib import Path
-
 from nexus.memory.store import MemoryStore
 
 
-def test_conversation_history_add_and_get(tmp_path: Path) -> None:
-    db_path = tmp_path / "memory.db"
-    store = MemoryStore(db_path=str(db_path))
+def test_memory_persistence_and_limit(tmp_path: Path) -> None:
+    mem_file = tmp_path / "memory.json"
+    store = MemoryStore(mem_file, max_history=3)
 
-    store.add_message("user", "Hello NEXUS")
-    store.add_message("assistant", "Hello! How can I help?")
+    store.add_message("user", "سلام")
+    store.add_message("assistant", "سلام! چطور کمکت کنم؟")
+    store.add_message("user", "ساعت چنده؟")
+    store.add_message("assistant", "الان ساعت ۵ است.")
 
-    history = store.get_history(limit=10)
-    assert len(history) == 2
-    assert history[0]["role"] == "user"
-    assert history[0]["content"] == "Hello NEXUS"
-    assert history[1]["role"] == "assistant"
-    assert history[1]["content"] == "Hello! How can I help?"
+    recent = store.get_recent_messages(limit=10)
+    assert len(recent) == 3
+    assert recent[0].content == "سلام! چطور کمکت کنم؟"
+
+    reloaded = MemoryStore(mem_file, max_history=3)
+    assert len(reloaded.get_recent_messages()) == 3
 
 
-def test_configurable_memory_set_and_get_all(tmp_path: Path) -> None:
-    db_path = tmp_path / "memory.db"
-    store = MemoryStore(db_path=str(db_path))
+def test_memory_facts(tmp_path: Path) -> None:
+    mem_file = tmp_path / "facts.json"
+    store = MemoryStore(mem_file)
+    store.set_fact("language", "fa")
 
-    store.set_memory("user_name", "Amir")
-    store.set_memory("preferred_language", "fa")
-
-    all_mem = store.get_all_memory()
-    assert all_mem["user_name"] == "Amir"
-    assert all_mem["preferred_language"] == "fa"
+    reloaded = MemoryStore(mem_file)
+    assert reloaded.get_all_facts() == {"language": "fa"}
