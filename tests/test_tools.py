@@ -1,23 +1,29 @@
-from __future__ import annotations
-
+from pathlib import Path
 import pytest
-
+from nexus.security.permissions import PermissionManager, PermissionPolicy
 from nexus.tools.apps import LaunchAppTool
+from nexus.tools.registry import ToolRegistry
 
 
-def test_launch_app_blocks_non_allowlisted_app() -> None:
-    tool = LaunchAppTool(allowlisted_apps=["notepad", "calculator"])
+@pytest.mark.asyncio
+async def test_launch_app_blocks_command_injection() -> None:
+    tool = LaunchAppTool()
+    res = await tool.execute(app_name="notepad.exe && calc.exe")
+    assert res.success is False
+    assert "غیرمجاز" in res.output
 
-    with pytest.raises(PermissionError):
-        tool.run(app_name="powershell")
 
+@pytest.mark.asyncio
+async def test_tool_registry_enforces_permissions(tmp_path: Path) -> None:
+    perm_manager = PermissionManager(tmp_path / "perm.json")
+    perm_manager.set_policy("launch_app", PermissionPolicy.DENY)
 
-def test_launch_app_allows_allowlisted_app(monkeypatch: pytest.MonkeyPatch) -> None:
-    launched: list[str] = []
-    monkeypatch.setattr("subprocess.Popen", lambda cmd, *a, **kw: launched.append(str(cmd)))
+    registry = ToolRegistry(perm_manager)
+    declarations = registry.get_gemini_declarations()
+    tool_names = {d["name"] for d in declarations}
 
-    tool = LaunchAppTool(allowlisted_apps=["notepad", "calculator"])
-    result = tool.run(app_name="notepad")
+    assert {"launch_app", "list_windows", "focus_window", "close_window", "capture_screen"}.issubset(tool_names)
 
-    assert result is not None
-    assert len(launched) == 1
+    result = await registry.execute_tool("launch_app", {"app_name": "notepad"})
+    assert result.success is False
+    assert "رد شد" in result.output
