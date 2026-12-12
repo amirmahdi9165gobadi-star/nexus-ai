@@ -20,7 +20,10 @@ from nexus.security.permissions import PermissionManager
 from nexus.security.vault import SecretVault, SecretVaultError
 from nexus.tools.registry import ToolRegistry
 from nexus.ui.app import ClipboardBridge, NexusMainWindow, PermissionBridge
+from nexus.ui.command_palette import CommandPalette
 from nexus.ui.dialogs import ApiKeyDialog
+from nexus.ui.hotkeys import GlobalHotkeyManager
+from nexus.ui.quick_actions import QuickActionsPopup
 
 
 def main() -> int:
@@ -47,6 +50,9 @@ def main() -> int:
     window: NexusMainWindow | None = None
     server: uvicorn.Server | None = None
     server_future: concurrent.futures.Future[None] | None = None
+    hotkeys: GlobalHotkeyManager | None = None
+    command_palette: CommandPalette | None = None
+    quick_actions: QuickActionsPopup | None = None
     exit_code = 1
     try:
         memory = MemoryStore(config.database_file)
@@ -80,6 +86,53 @@ def main() -> int:
         bridge = PermissionBridge(window, permissions)
         permissions.confirmation_callback = bridge.ask_user
 
+        def show_full_chat() -> None:
+            if window is not None:
+                window.showNormal()
+                window.raise_()
+                window.activateWindow()
+
+        command_palette = CommandPalette(
+            orchestrator,
+            runtime,
+            lambda: memory.active_session_id if memory is not None else "",
+            show_full_chat,
+            window,
+        )
+        quick_actions = QuickActionsPopup(
+            orchestrator,
+            runtime,
+            lambda: memory.active_session_id if memory is not None else "",
+            window,
+        )
+        hotkeys = GlobalHotkeyManager(qt_app)
+
+        def register_hotkeys() -> None:
+            palette_ok = hotkeys.bind(
+                "command_palette",
+                settings.command_palette_hotkey,
+                command_palette.toggle,
+                settings.command_palette_enabled,
+            )
+            quick_ok = hotkeys.bind(
+                "quick_actions",
+                settings.quick_actions_hotkey,
+                quick_actions.capture_and_show,
+                settings.quick_actions_enabled,
+            )
+            if not palette_ok or not quick_ok:
+                unavailable = []
+                if not palette_ok:
+                    unavailable.append("command palette")
+                if not quick_ok:
+                    unavailable.append("quick actions")
+                window.status_label.setText("Hotkey unavailable: " + ", ".join(unavailable))
+            else:
+                window.status_label.setText("●  Ready")
+
+        register_hotkeys()
+        window.quick_access_hotkeys_changed = register_hotkeys
+
         if local_api_token:
             server = uvicorn.Server(
                 uvicorn.Config(
@@ -108,6 +161,12 @@ def main() -> int:
             f"The application could not start or continue: {type(exc).__name__}.",
         )
     finally:
+        if hotkeys is not None:
+            hotkeys.shutdown()
+        if command_palette is not None:
+            command_palette.dismiss()
+        if quick_actions is not None:
+            quick_actions.dismiss()
         if window is not None:
             window.cancel_background_work()
             window.cleanup_audio()

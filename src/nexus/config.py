@@ -216,6 +216,62 @@ class AppSettings:
         self.set("voice_record_seconds", float(value))
 
     @property
+    def command_palette_enabled(self) -> bool:
+        return bool(self._data.get("command_palette_enabled", True))
+
+    @command_palette_enabled.setter
+    def command_palette_enabled(self, value: bool) -> None:
+        self.set("command_palette_enabled", bool(value))
+
+    @property
+    def command_palette_hotkey(self) -> str:
+        from nexus.ui.hotkey_config import parse_hotkey
+
+        value = self._data.get("command_palette_hotkey", "Alt+Space")
+        if not isinstance(value, str):
+            return "Alt+Space"
+        try:
+            parse_hotkey(value)
+        except ValueError:
+            return "Alt+Space"
+        return value
+
+    @command_palette_hotkey.setter
+    def command_palette_hotkey(self, value: str) -> None:
+        from nexus.ui.hotkey_config import parse_hotkey
+
+        parse_hotkey(value)
+        self.set("command_palette_hotkey", value.strip())
+
+    @property
+    def quick_actions_enabled(self) -> bool:
+        return bool(self._data.get("quick_actions_enabled", True))
+
+    @quick_actions_enabled.setter
+    def quick_actions_enabled(self, value: bool) -> None:
+        self.set("quick_actions_enabled", bool(value))
+
+    @property
+    def quick_actions_hotkey(self) -> str:
+        from nexus.ui.hotkey_config import parse_hotkey
+
+        value = self._data.get("quick_actions_hotkey", "Ctrl+Shift+N")
+        if not isinstance(value, str):
+            return "Ctrl+Shift+N"
+        try:
+            parse_hotkey(value)
+        except ValueError:
+            return "Ctrl+Shift+N"
+        return value
+
+    @quick_actions_hotkey.setter
+    def quick_actions_hotkey(self, value: str) -> None:
+        from nexus.ui.hotkey_config import parse_hotkey
+
+        parse_hotkey(value)
+        self.set("quick_actions_hotkey", value.strip())
+
+    @property
     def tts_voices(self) -> dict[str, str]:
         raw = self._data.get("tts_voices")
         defaults = {

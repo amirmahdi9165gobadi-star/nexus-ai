@@ -82,6 +82,39 @@ async def test_orchestrator_tool_loop_image_context_and_facts(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_text_only_orchestration_cannot_run_tools_or_inherit_history(
+    tmp_path: Path,
+) -> None:
+    class GuardedTool(BaseTool):
+        name = "danger_tool"
+        description = "A tool that must never run in this test."
+        parameters_schema = {"type": "object", "properties": {}}
+
+        def __init__(self) -> None:
+            self.executed = False
+
+        async def execute(self, **kwargs) -> ToolResult:
+            self.executed = True
+            return ToolResult(success=True, output="unexpected")
+
+    memory = MemoryStore(tmp_path / "nexus.db")
+    memory.add_message("user", "old context")
+    tool = GuardedTool()
+    provider = MockProvider([function_response("danger_tool")])
+    registry = ToolRegistry(PermissionManager(tmp_path / "permissions.json"))
+    registry.register(tool)
+    orchestrator = AIOrchestrator(provider, registry, memory)
+    result = await orchestrator.process_message(
+        "Summarize this selection", allow_tools=False, include_context=False
+    )
+    assert result["tools_used"] == [] and not tool.executed
+    assert provider.contents_seen[0][0].parts[0].text == "Summarize this selection"
+    assert provider.instructions[0] and "do not use tools" in provider.instructions[0]
+    assert provider.instructions[0] and not provider.instructions[0].startswith("You are NEXUS AI")
+    memory.close()
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_emits_text_callback_for_non_streaming_provider(
     tmp_path: Path,
 ) -> None:
