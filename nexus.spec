@@ -18,11 +18,29 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "keyring.backends.Windows",
     "pygetwindow",
+    "pywinauto",
+    "jsonschema",
+    "bleach",
     "mss",
     "edge_tts",
+    "psutil",
+    "markdown",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
 ]
 
-for pkg in ("faster_whisper", "ctranslate2", "google.genai"):
+for pkg in (
+    "faster_whisper",
+    "ctranslate2",
+    "google.genai",
+    "psutil",
+    "markdown",
+    "keyring",
+    "edge_tts",
+    "jsonschema",
+    "bleach",
+    "pywinauto",
+):
     try:
         p_datas, p_bins, p_hidden = collect_all(pkg)
         datas += p_datas

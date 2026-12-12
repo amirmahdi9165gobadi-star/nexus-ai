@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -28,10 +30,19 @@ ConfirmationCallback = Callable[[PermissionRequest], Awaitable[bool]]
 class PermissionManager:
     DEFAULT_POLICIES: dict[str, PermissionPolicy] = {
         "capture_screen": PermissionPolicy.ASK,
+        "get_active_window_text": PermissionPolicy.ALLOW,
+        "interact_with_window": PermissionPolicy.ASK,
         "launch_app": PermissionPolicy.ASK,
         "close_window": PermissionPolicy.ASK,
         "focus_window": PermissionPolicy.ALLOW,
         "list_windows": PermissionPolicy.ALLOW,
+        "get_clipboard": PermissionPolicy.ASK,
+        "set_clipboard": PermissionPolicy.ASK,
+        "get_system_info": PermissionPolicy.ALLOW,
+        "open_url": PermissionPolicy.ASK,
+        "remember_fact": PermissionPolicy.ASK,
+        "forget_fact": PermissionPolicy.ASK,
+        "recall_facts": PermissionPolicy.ALLOW,
     }
 
     def __init__(
@@ -41,37 +52,74 @@ class PermissionManager:
     ) -> None:
         self.storage_path = storage_path
         self.confirmation_callback = confirmation_callback
+        self._lock = threading.RLock()
         self._policies: dict[str, PermissionPolicy] = dict(self.DEFAULT_POLICIES)
         self._load()
 
     def _load(self) -> None:
         if not self.storage_path.exists():
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                logger.warning("Permission defaults are active but could not be persisted")
             return
         try:
             raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Permission policy root must be an object")
+            loaded = dict(self.DEFAULT_POLICIES)
             for tool, policy_str in raw.items():
-                self._policies[tool] = PermissionPolicy(policy_str)
+                if not isinstance(tool, str):
+                    raise ValueError("Permission tool names must be text")
+                loaded[tool] = PermissionPolicy(policy_str)
+            self._policies = loaded
         except Exception as exc:
-            logger.error("خطا در بارگذاری فایل مجوزها، بازگشت به پیش‌فرض: %s", exc)
+            self._policies = dict(self.DEFAULT_POLICIES)
+            logger.error(
+                "Permission policy load failed (%s); using safe defaults", type(exc).__name__
+            )
 
     def _save(self) -> None:
+        temp_file = self.storage_path.with_suffix(".tmp")
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            data = {k: v.value for k, v in self._policies.items()}
-            temp_file = self.storage_path.with_suffix(".tmp")
-            temp_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-            temp_file.replace(self.storage_path)
+            data = {key: policy.value for key, policy in self._policies.items()}
+            with temp_file.open("w", encoding="utf-8") as stream:
+                json.dump(data, stream, indent=2, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_file, self.storage_path)
         except Exception as exc:
-            logger.error("خطا در ذخیره فایل مجوزها: %s", exc)
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            logger.error("Permission policy persistence failed (%s)", type(exc).__name__)
+            raise OSError("Permission policy could not be saved.") from exc
+
+    @property
+    def policies(self) -> dict[str, PermissionPolicy]:
+        with self._lock:
+            return dict(self._policies)
 
     def get_policy(self, tool_name: str) -> PermissionPolicy:
-        return self._policies.get(tool_name, PermissionPolicy.ASK)
+        with self._lock:
+            return self._policies.get(tool_name, PermissionPolicy.ASK)
 
     def set_policy(self, tool_name: str, policy: PermissionPolicy) -> None:
-        self._policies[tool_name] = policy
-        self._save()
-        logger.info("سیاست دسترسی ابزار '%s' به '%s' تغییر کرد.", tool_name, policy.value)
+        normalized = PermissionPolicy(policy)
+        with self._lock:
+            previous = self._policies.get(tool_name)
+            self._policies[tool_name] = normalized
+            try:
+                self._save()
+            except OSError:
+                if previous is None:
+                    self._policies.pop(tool_name, None)
+                else:
+                    self._policies[tool_name] = previous
+                raise
+        logger.info("Policy updated for tool '%s' to '%s'.", tool_name, normalized.value)
 
     async def authorize(
         self,
@@ -90,7 +138,8 @@ class PermissionManager:
 
         if self.confirmation_callback is None:
             logger.warning(
-                "ابزار '%s' نیاز به تایید دارد اما callback رابط کاربری متصل نیست.", tool_name
+                "ابزار '%s' نیاز به تایید دارد اما callback رابط کاربری متصل نیست.",
+                tool_name,
             )
             return False
 
@@ -99,6 +148,14 @@ class PermissionManager:
             description=description,
             arguments=arguments or {},
         )
-        approved = await self.confirmation_callback(req)
-        logger.info("نتیجه تایید کاربر برای ابزار '%s': %s", tool_name, approved)
-        return approved
+        try:
+            approved = await self.confirmation_callback(req)
+        except Exception as exc:
+            logger.warning(
+                "Permission confirmation failed for '%s' (%s)",
+                tool_name,
+                type(exc).__name__,
+            )
+            return False
+        logger.info("Permission decision for tool '%s': %s", tool_name, approved)
+        return bool(approved)

@@ -1,42 +1,46 @@
-"""Abstract base interfaces for AI providers in NEXUS AI."""
+"""Provider contract shared by model integrations."""
 
 from __future__ import annotations
 
+import base64
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Any
 
-
-@dataclass(slots=True)
-class ToolCall:
-    """Represents a single tool invocation requested by an AI model."""
-
-    name: str
-    arguments: dict[str, Any] = field(default_factory=dict)
-    id: str = ""
+from google.genai import types
 
 
-@dataclass(slots=True)
-class AIResponse:
-    """Normalized response returned by an AIProvider implementation."""
-
-    text: str = ""
-    tool_calls: list[ToolCall] = field(default_factory=list)
-    raw: Any = None
-
-
-class AIProvider(ABC):
-    """Abstract base class for LLM providers."""
-
+class BaseAIProvider(ABC):
     @abstractmethod
-    async def generate(
+    async def generate_turn(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
+        contents: list[types.Content],
+        tool_declarations: list[dict[str, Any]],
         system_instruction: str | None = None,
-    ) -> AIResponse:
-        """Generate a response given conversation messages and optional tool schemas."""
+    ) -> types.GenerateContentResponse:
+        """Generate one model turn using normalized Gemini content structures."""
+
+    async def generate_turn_stream(
+        self,
+        contents: list[types.Content],
+        tool_declarations: list[dict[str, Any]],
+        system_instruction: str | None = None,
+        on_text: Callable[[str], None] | None = None,
+    ) -> types.GenerateContentResponse:
+        """Generate a turn, exposing text as soon as possible where supported."""
+        response = await self.generate_turn(contents, tool_declarations, system_instruction)
+        if on_text and response.text:
+            on_text(response.text)
+        return response
+
+    @staticmethod
+    def build_image_part(image_base64: str, mime_type: str = "image/jpeg") -> types.Part:
+        """Convert validated base64 image data into the SDK's image part."""
+        return types.Part.from_bytes(
+            data=base64.b64decode(image_base64, validate=True),
+            mime_type=mime_type,
+        )
 
     @abstractmethod
-    async def health_check(self) -> bool:
-        """Return True if the provider is configured and reachable."""
+    async def close(self) -> None:
+        """Release provider resources."""
