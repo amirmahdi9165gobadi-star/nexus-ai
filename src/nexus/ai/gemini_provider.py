@@ -51,6 +51,10 @@ class GeminiProvider(BaseAIProvider):
         else:
             await self.close_client(previous_client)
 
+    async def update_api_key(self, api_key: str) -> None:
+        """Replace the credential without changing the configured model."""
+        await self.reload_api_key(api_key)
+
     async def generate_turn(
         self,
         contents: list[types.Content],

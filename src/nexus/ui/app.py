@@ -367,9 +367,8 @@ class NexusMainWindow(QMainWindow):
 
     def _append_chat(self, sender: str, text: str, kind: str = "assistant") -> None:
         safe_sender = html.escape(sender)
-        rendered = markdown.markdown(
-            html.escape(text), extensions=["fenced_code", "tables", "nl2br"]
-        )
+        safe_text = html.escape(text).replace("\n", "<br>")
+        rendered = markdown.markdown(safe_text, extensions=["fenced_code", "tables", "nl2br"])
         css = {
             "user": "#14352f",
             "assistant": "#142033",
@@ -400,7 +399,7 @@ class NexusMainWindow(QMainWindow):
 
     def _track(self, worker: AsyncWorker) -> None:
         self._workers.add(worker)
-        worker.finished.connect(lambda w=worker: self._worker_finished(w))
+        worker.finished.connect(self._worker_finished, Qt.ConnectionType.QueuedConnection)
         worker.start()
 
     def _worker_finished(self, worker: AsyncWorker) -> None:
@@ -422,8 +421,10 @@ class NexusMainWindow(QMainWindow):
             self.stt.listen_and_transcribe,
             duration_seconds=self.settings.voice_record_seconds,
         )
-        worker.finished_with_result.connect(self._on_voice_transcribed)
-        worker.failed_with_error.connect(self._on_worker_error)
+        worker.finished_with_result.connect(
+            self._on_voice_transcribed, Qt.ConnectionType.QueuedConnection
+        )
+        worker.failed_with_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
         self._track(worker)
 
     def _on_voice_transcribed(self, result: tuple[str, str]) -> None:
@@ -442,8 +443,11 @@ class NexusMainWindow(QMainWindow):
             prompt,
             self.memory.active_session_id,
         )
-        worker.finished_with_result.connect(lambda result: self._on_ai_replied(result, speak_reply))
-        worker.failed_with_error.connect(self._on_worker_error)
+        worker.finished_with_result.connect(
+            lambda result: self._on_ai_replied(result, speak_reply),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        worker.failed_with_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
         self._track(worker)
 
     def _cancel_current(self) -> None:
@@ -461,8 +465,12 @@ class NexusMainWindow(QMainWindow):
         self._refresh_sessions()
         if speak_reply and reply:
             worker = AsyncWorker(self.runtime, self.tts.synthesize_to_file, reply)
-            worker.finished_with_result.connect(self._play_audio_file)
-            worker.failed_with_error.connect(self._on_worker_error)
+            worker.finished_with_result.connect(
+                self._play_audio_file, Qt.ConnectionType.QueuedConnection
+            )
+            worker.failed_with_error.connect(
+                self._on_worker_error, Qt.ConnectionType.QueuedConnection
+            )
             self._track(worker)
 
     def _play_audio_file(self, path: Path | None) -> None:
@@ -509,17 +517,18 @@ class NexusMainWindow(QMainWindow):
         dialog.exec()
 
     def _reload_api_key(self, api_key: str) -> None:
-        reload_provider = getattr(self.orchestrator.provider, "reload_api_key", None)
-        if not callable(reload_provider):
+        update_provider_key = getattr(self.orchestrator.provider, "update_api_key", None)
+        if not callable(update_provider_key):
             self._on_worker_error("The configured AI provider does not support credential reload.")
             return
-        worker = AsyncWorker(self.runtime, reload_provider, api_key, self.settings.model_name)
+        worker = AsyncWorker(self.runtime, update_provider_key, api_key)
         worker.finished_with_result.connect(
             lambda _result: self._append_chat(
                 "Settings", "API key securely saved and provider reloaded.", "tool"
-            )
+            ),
+            Qt.ConnectionType.QueuedConnection,
         )
-        worker.failed_with_error.connect(self._on_worker_error)
+        worker.failed_with_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
         self._track(worker)
 
     def _open_settings(self) -> None:

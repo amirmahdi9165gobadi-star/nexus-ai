@@ -25,7 +25,7 @@ def get_app_data_dir() -> Path:
 
 class AppConfig(BaseModel):
     app_name: str = "NEXUS AI"
-    version: str = "2.0.0"
+    version: str = "1.0.0"
     host: str = "127.0.0.1"
     port: int = 8765
 
