@@ -1,15 +1,22 @@
+"""On-demand local speech recognition; heavy audio/model modules load on first use."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
-import numpy as np
-import sounddevice as sd
-from faster_whisper import WhisperModel
+import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
+    from faster_whisper import WhisperModel
 
 logger = logging.getLogger("nexus.integrations.stt")
 
 
 class SpeechToTextEngine:
+    """Audio service that has no NumPy, PortAudio, or Whisper import cost at startup."""
+
     def __init__(
         self,
         model_size: str = "base",
@@ -20,20 +27,29 @@ class SpeechToTextEngine:
         self.device = device
         self.compute_type = compute_type
         self._model: WhisperModel | None = None
+        self._model_lock = threading.Lock()
         self.sample_rate = 16000
 
     def _get_model(self) -> WhisperModel:
         if self._model is None:
-            logger.info("در حال بارگذاری مدل Whisper (%s)...", self.model_size)
-            self._model = WhisperModel(
-                self.model_size,
-                device=self.device,
-                compute_type=self.compute_type,
-            )
+            with self._model_lock:
+                if self._model is None:
+                    from faster_whisper import WhisperModel
+
+                    logger.info(
+                        "Loading Whisper model (%s) on first voice request", self.model_size
+                    )
+                    self._model = WhisperModel(
+                        self.model_size,
+                        device=self.device,
+                        compute_type=self.compute_type,
+                    )
         return self._model
 
     def _record_audio_sync(self, duration_seconds: float) -> np.ndarray:
-        frames = int(duration_seconds * self.sample_rate)
+        import sounddevice as sd
+
+        frames = max(1, int(duration_seconds * self.sample_rate))
         recording = sd.rec(
             frames,
             samplerate=self.sample_rate,
@@ -52,8 +68,7 @@ class SpeechToTextEngine:
             vad_filter=True,
         )
         text = " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
-        detected_lang = info.language or "en"
-        return text, detected_lang
+        return text, info.language or "en"
 
     async def listen_and_transcribe(
         self,
@@ -62,9 +77,13 @@ class SpeechToTextEngine:
     ) -> tuple[str, str]:
         try:
             audio = await asyncio.to_thread(self._record_audio_sync, duration_seconds)
+            import numpy as np
+
             if np.max(np.abs(audio)) < 0.005:
                 return "", "en"
             return await asyncio.to_thread(self._transcribe_sync, audio, language)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            logger.error("خطا در ضبط یا تبدیل گفتار به متن: %s", exc)
-            raise RuntimeError(f"خطای میکروفون یا تبدیل صدا: {exc}") from exc
+            logger.error("Speech capture or transcription failed (%s)", type(exc).__name__)
+            raise RuntimeError(f"Microphone or speech recognition failed: {exc}") from exc

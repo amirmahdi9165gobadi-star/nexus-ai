@@ -79,6 +79,7 @@ class AsyncWorker(QObject):
             kwargs,
         )
         self.future: concurrent.futures.Future[Any] | None = None
+        self._cancel_requested = threading.Event()
         self.thread = threading.Thread(target=self._run, name="NexusAsyncWorker", daemon=True)
 
     def start(self) -> None:
@@ -87,6 +88,8 @@ class AsyncWorker(QObject):
     def _run(self) -> None:
         try:
             self.future = self.runtime.submit(self.coro_fn(*self.args, **self.kwargs))
+            if self._cancel_requested.is_set():
+                self.future.cancel()
             self.finished_with_result.emit(self.future.result())
         except concurrent.futures.CancelledError:
             self.failed_with_error.emit("Request cancelled.")
@@ -97,6 +100,7 @@ class AsyncWorker(QObject):
             self.finished.emit(self)
 
     def cancel(self) -> None:
+        self._cancel_requested.set()
         if self.future:
             self.future.cancel()
 
@@ -186,6 +190,7 @@ class PermissionBridge(QObject):
 
 class NexusMainWindow(QMainWindow):
     tool_status = Signal(str, str)
+    assistant_delta = Signal(str)
 
     def __init__(
         self,
@@ -212,6 +217,10 @@ class NexusMainWindow(QMainWindow):
             settings,
         )
         self._workers: set[AsyncWorker] = set()
+        self._stream_lock = threading.Lock()
+        self._stream_buffer = ""
+        self._stream_finished = True
+        self._stream_card_open = False
         self._quitting = False
         self._audio_path: Path | None = None
         self.setWindowTitle("NEXUS AI · Desktop Intelligence")
@@ -221,6 +230,7 @@ class NexusMainWindow(QMainWindow):
         self._setup_audio()
         self._setup_ui()
         self.tool_status.connect(self._set_tool_status)
+        self.assistant_delta.connect(self._on_assistant_delta, Qt.ConnectionType.QueuedConnection)
         self.orchestrator.progress_callback = self.tool_status.emit
         self._setup_tray()
         self._refresh_sessions()
@@ -437,11 +447,21 @@ class NexusMainWindow(QMainWindow):
 
     def _run_ai_prompt(self, prompt: str, speak_reply: bool) -> None:
         self._set_busy(True, "Thinking…")
+        with self._stream_lock:
+            self._stream_buffer = ""
+        self._stream_finished = False
+
+        def emit_delta(text: str) -> None:
+            with self._stream_lock:
+                self._stream_buffer += text
+            self.assistant_delta.emit(text)
+
         worker = AsyncWorker(
             self.runtime,
             self.orchestrator.process_message,
             prompt,
             self.memory.active_session_id,
+            emit_delta,
         )
         worker.finished_with_result.connect(
             lambda result: self._on_ai_replied(result, speak_reply),
@@ -450,17 +470,41 @@ class NexusMainWindow(QMainWindow):
         worker.failed_with_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
         self._track(worker)
 
+    def _on_assistant_delta(self, text: str) -> None:
+        if self._stream_finished or not text:
+            return
+        if not self._stream_card_open:
+            self.chat_view.append(
+                '<div style="background:#142033;border:1px solid #2a3a4e;border-radius:14px;padding:12px 15px;margin:10px 3px;">'
+                '<div style="color:#51d6b3;font-weight:700;margin-bottom:5px">NEXUS</div><div>'
+            )
+            self._stream_card_open = True
+        self.chat_view.insertHtml(html.escape(text).replace("\\n", "<br>"))
+        self.chat_view.ensureCursorVisible()
+
     def _cancel_current(self) -> None:
         for worker in tuple(self._workers):
             worker.cancel()
-        self._set_busy(False, "Cancelling…")
+        self._set_busy(True, "Cancelling…")
+        self.cancel_btn.setEnabled(False)
 
     def _on_ai_replied(self, result: dict[str, Any], speak_reply: bool) -> None:
         reply = str(result.get("reply", ""))
+        with self._stream_lock:
+            streamed = self._stream_buffer
+        self._stream_finished = True
         tools = result.get("tools_used", [])
         if tools:
             self._append_chat("Tool activity", " · ".join(map(str, tools)), "tool")
-        self._append_chat("NEXUS", reply)
+        if self._stream_card_open and streamed == reply:
+            self.chat_view.insertHtml("</div></div>")
+            self._stream_card_open = False
+        else:
+            if self._stream_card_open:
+                self.chat_view.insertHtml("</div></div>")
+                self._stream_card_open = False
+            if reply:
+                self._append_chat("NEXUS", reply)
         self._set_busy(False, "Ready")
         self._refresh_sessions()
         if speak_reply and reply:
@@ -508,6 +552,10 @@ class NexusMainWindow(QMainWindow):
             self._cleanup_audio_file()
 
     def _on_worker_error(self, error: str) -> None:
+        self._stream_finished = True
+        if self._stream_card_open:
+            self.chat_view.insertHtml("</div></div>")
+            self._stream_card_open = False
         self._append_chat("Notice", error, "error")
         self._set_busy(False, "Ready")
 

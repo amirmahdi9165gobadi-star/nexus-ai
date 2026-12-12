@@ -29,6 +29,7 @@ ConfirmationCallback = Callable[[PermissionRequest], Awaitable[bool]]
 class PermissionManager:
     DEFAULT_POLICIES: dict[str, PermissionPolicy] = {
         "capture_screen": PermissionPolicy.ASK,
+        "get_active_window_text": PermissionPolicy.ALLOW,
         "launch_app": PermissionPolicy.ASK,
         "close_window": PermissionPolicy.ASK,
         "focus_window": PermissionPolicy.ALLOW,

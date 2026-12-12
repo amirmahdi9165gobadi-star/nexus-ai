@@ -6,6 +6,7 @@ from typing import Any
 from nexus.security.permissions import PermissionManager
 from nexus.tools.apps import LaunchAppTool
 from nexus.tools.base import BaseTool, ToolResult
+from nexus.tools.context import GetActiveWindowTextTool
 from nexus.tools.screen import CaptureScreenTool
 from nexus.tools.windows import CloseWindowTool, FocusWindowTool, ListWindowsTool
 from nexus.tools.desktop import (
@@ -39,6 +40,7 @@ class ToolRegistry:
             ListWindowsTool(),
             FocusWindowTool(),
             CloseWindowTool(),
+            GetActiveWindowTextTool(),
             CaptureScreenTool(),
             GetClipboardTool(self.clipboard),
             SetClipboardTool(self.clipboard),
@@ -70,12 +72,18 @@ class ToolRegistry:
     def get_gemini_declarations(self) -> list[dict[str, Any]]:
         return [tool.to_gemini_declaration() for tool in self._tools.values()]
 
-    async def execute_tool(self, name: str, arguments: dict[str, Any] | None = None) -> ToolResult:
+    async def execute_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> ToolResult:
         tool = self.get(name)
         if tool is None:
             return ToolResult(success=False, output=f"ابزاری با نام '{name}' یافت نشد.")
 
-        args = arguments or {}
+        args = dict(arguments or {})
         allowed = await self.permission_manager.authorize(
             tool_name=tool.name,
             description=tool.description,
@@ -87,6 +95,8 @@ class ToolRegistry:
                 output=f"اجرای ابزار '{tool.name}' توسط کاربر یا سیاست امنیتی رد شد.",
             )
 
+        if name == "capture_screen":
+            args["_session_id"] = session_id or "default"
         logger.info("Executing tool '%s'", name)
         try:
             return await asyncio.wait_for(tool.execute(**args), timeout=30.0)

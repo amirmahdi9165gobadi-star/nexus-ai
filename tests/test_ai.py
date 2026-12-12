@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,6 +81,44 @@ async def test_orchestrator_tool_loop_image_context_and_facts(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_orchestrator_emits_text_callback_for_non_streaming_provider(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryStore(tmp_path / "nexus.db")
+    permissions = PermissionManager(tmp_path / "permissions.json")
+    provider = MockProvider([text_response("Incremental output")])
+    orchestrator = AIOrchestrator(provider, ToolRegistry(permissions), memory)
+    deltas: list[str] = []
+    result = await orchestrator.process_message("Say something", on_text=deltas.append)
+    assert result["reply"] == "Incremental output"
+    assert deltas == ["Incremental output"]
+    memory.close()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_propagates_request_cancellation(tmp_path: Path) -> None:
+    class BlockingProvider:
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+
+        async def generate_turn(self, contents, tool_declarations, system_instruction=None):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    memory = MemoryStore(tmp_path / "nexus.db")
+    provider = BlockingProvider()
+    orchestrator = AIOrchestrator(
+        provider, ToolRegistry(PermissionManager(tmp_path / "p.json")), memory
+    )
+    request = asyncio.create_task(orchestrator.process_message("Cancel me"))
+    await asyncio.wait_for(provider.started.wait(), timeout=1.0)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    memory.close()
+
+
+@pytest.mark.asyncio
 async def test_orchestrator_max_iteration_guard(tmp_path: Path) -> None:
     memory = MemoryStore(tmp_path / "nexus.db")
     permissions = PermissionManager(tmp_path / "permissions.json")
@@ -106,6 +145,42 @@ async def test_memory_tools_round_trip_facts(tmp_path: Path) -> None:
     forgotten = await ForgetFactTool(memory).execute(key="preferred_language")
     assert forgotten.success and memory.get_all_facts() == {}
     memory.close()
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_streams_deltas_and_returns_complete_response() -> None:
+    chunks = [
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[types.Part.from_text(text="Hello ")])
+                )
+            ]
+        ),
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[types.Part.from_text(text="world")])
+                )
+            ]
+        ),
+    ]
+
+    class Models:
+        async def generate_content_stream(self, **kwargs):
+            for chunk in chunks:
+                yield chunk
+
+    provider = object.__new__(GeminiProvider)
+    provider.client = SimpleNamespace(aio=SimpleNamespace(models=Models()))
+    provider.model_name = "gemini-test"
+    provider.timeout_seconds = 5.0
+    provider._active_requests = 0
+    provider._retired_clients = []
+    deltas: list[str] = []
+    response = await provider.generate_turn_stream([], [], on_text=deltas.append)
+    assert deltas == ["Hello ", "world"]
+    assert response.text == "Hello world"
 
 
 @pytest.mark.asyncio

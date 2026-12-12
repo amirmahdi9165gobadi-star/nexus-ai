@@ -72,7 +72,10 @@ class AIOrchestrator:
         )
 
     async def process_message(
-        self, user_message: str, session_id: str | None = None
+        self,
+        user_message: str,
+        session_id: str | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         cleaned_prompt = user_message.strip()
         if not cleaned_prompt:
@@ -87,9 +90,20 @@ class AIOrchestrator:
         tools_used: list[str] = []
 
         for _ in range(self.max_iterations):
-            response = await self.provider.generate_turn(
-                contents, declarations, self._system_instruction(cleaned_prompt)
-            )
+            generate_stream = getattr(self.provider, "generate_turn_stream", None)
+            if callable(generate_stream):
+                response = await generate_stream(
+                    contents,
+                    declarations,
+                    self._system_instruction(cleaned_prompt),
+                    on_text,
+                )
+            else:
+                response = await self.provider.generate_turn(
+                    contents, declarations, self._system_instruction(cleaned_prompt)
+                )
+                if on_text and response.text:
+                    on_text(response.text)
 
             if not response.candidates or not response.candidates[0].content:
                 fallback = "پاسخی از مدل دریافت نشد."
@@ -119,7 +133,9 @@ class AIOrchestrator:
                 tools_used.append(tool_name)
                 if self.progress_callback:
                     self.progress_callback(tool_name, "running")
-                result = await self.tool_registry.execute_tool(tool_name, args)
+                result = await self.tool_registry.execute_tool(
+                    tool_name, args, session_id=session_id
+                )
                 if self.progress_callback:
                     self.progress_callback(tool_name, "completed" if result.success else "failed")
                 response_parts.append(
