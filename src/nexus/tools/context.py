@@ -42,7 +42,7 @@ def _read_foreground_window() -> ActiveWindowSnapshot:
 
     from ctypes import wintypes
 
-    user32 = ctypes.windll.user32
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     user32.GetForegroundWindow.restype = wintypes.HWND
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     user32.GetWindowTextLengthW.restype = ctypes.c_int
@@ -81,6 +81,12 @@ def _read_foreground_window() -> ActiveWindowSnapshot:
         for control in window.descendants():
             try:
                 if not control.is_visible():
+                    continue
+                element_info = getattr(control, "element_info", None)
+                is_password = getattr(element_info, "is_password", False)
+                if callable(is_password):
+                    is_password = is_password()
+                if bool(is_password):
                     continue
                 value = control.window_text().strip()
                 if value and value != title and value not in seen:

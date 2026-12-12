@@ -27,6 +27,8 @@ jobs:
         run: ruff check src tests
       - name: Formatting check
         run: ruff format --check src tests
+      - name: Type check
+        run: mypy
       - name: Test
         run: pytest -v
       - name: Build Windows executable

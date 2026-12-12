@@ -88,11 +88,17 @@ async def test_screen_capture_resizes_compresses_and_deduplicates_per_session() 
 
 
 @pytest.mark.asyncio
-async def test_registry_passes_session_for_screen_deduplication(tmp_path: Path) -> None:
+async def test_registry_passes_session_for_screen_deduplication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     permissions = PermissionManager(tmp_path / "permissions.json")
     permissions.set_policy("capture_screen", PermissionPolicy.ALLOW)
     registry = ToolRegistry(permissions)
-    registry.register(CaptureScreenTool(lambda _mode: Image.new("RGB", (32, 32), "black")))
+    monkeypatch.setattr(
+        CaptureScreenTool,
+        "_grab_screen",
+        staticmethod(lambda _mode: Image.new("RGB", (32, 32), "black")),
+    )
     first = await registry.execute_tool("capture_screen", session_id="chat-a")
     duplicate = await registry.execute_tool("capture_screen", session_id="chat-a")
     other_session = await registry.execute_tool("capture_screen", session_id="chat-b")
@@ -114,9 +120,10 @@ async def test_screen_capture_force_bypasses_hash_deduplication() -> None:
 def test_startup_imports_do_not_load_speech_or_image_native_stacks() -> None:
     script = (
         "import sys; from nexus.integrations.stt import SpeechToTextEngine; "
+        "from nexus.integrations.tts import TextToSpeechEngine; "
         "from nexus.tools.context import GetActiveWindowTextTool; "
         "from nexus.tools.screen import CaptureScreenTool; "
-        "assert not {'numpy', 'sounddevice', 'faster_whisper', 'mss', 'PIL'} & sys.modules.keys(); "
+        "assert not {'numpy', 'sounddevice', 'faster_whisper', 'mss', 'PIL', 'edge_tts'} & sys.modules.keys(); "
         "engine=SpeechToTextEngine(); assert engine._model is None"
     )
     completed = subprocess.run(

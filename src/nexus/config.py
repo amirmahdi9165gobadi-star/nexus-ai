@@ -123,23 +123,37 @@ class AppSettings:
             self._data = {}
 
     def _save(self) -> None:
+        tmp = self.settings_path.with_suffix(".tmp")
         try:
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.settings_path.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(self._data, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            tmp.replace(self.settings_path)
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.error("Failed to save settings: %s", exc)
+            with tmp.open("w", encoding="utf-8") as stream:
+                json.dump(self._data, stream, indent=2, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.settings_path)
+        except Exception as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            logger.error("Failed to persist application settings (%s)", type(exc).__name__)
+            raise OSError("Application settings could not be saved.") from exc
 
     def get(self, key: str, default: object = None) -> object:
         return self._data.get(key, default)
 
     def set(self, key: str, value: object) -> None:
+        missing = object()
+        previous = self._data.get(key, missing)
         self._data[key] = value
-        self._save()
+        try:
+            self._save()
+        except OSError:
+            if previous is missing:
+                self._data.pop(key, None)
+            else:
+                self._data[key] = previous
+            raise
 
     @property
     def model_name(self) -> str:
@@ -166,6 +180,28 @@ class AppSettings:
     @whisper_model_size.setter
     def whisper_model_size(self, value: str) -> None:
         self.set("whisper_model_size", value.strip())
+
+    @property
+    def voice_language(self) -> str:
+        value = self._data.get("voice_language", "auto")
+        return value if isinstance(value, str) and value in {"auto", "fa", "tr", "en"} else "auto"
+
+    @voice_language.setter
+    def voice_language(self, value: str) -> None:
+        if value not in {"auto", "fa", "tr", "en"}:
+            raise ValueError("Unsupported speech language")
+        self.set("voice_language", value)
+
+    @property
+    def microphone_device(self) -> int | None:
+        value = self._data.get("microphone_device")
+        return value if isinstance(value, int) and value >= 0 else None
+
+    @microphone_device.setter
+    def microphone_device(self, value: int | None) -> None:
+        if value is not None and value < 0:
+            raise ValueError("Microphone device index must be non-negative")
+        self.set("microphone_device", value)
 
     @property
     def voice_record_seconds(self) -> float:

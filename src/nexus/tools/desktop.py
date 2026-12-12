@@ -13,15 +13,6 @@ import psutil
 from nexus.tools.base import BaseTool, ToolResult
 
 
-def _qt_app():
-    try:
-        from PySide6.QtGui import QGuiApplication
-
-        return QGuiApplication.instance()
-    except (ImportError, OSError, RuntimeError):
-        return None
-
-
 logger = logging.getLogger("nexus.tools.desktop")
 
 
@@ -35,23 +26,19 @@ class GetClipboardTool(BaseTool):
         self.clipboard = clipboard
 
     async def execute(self, **kwargs: Any) -> ToolResult:
+        if self.clipboard is None:
+            return ToolResult(
+                success=False,
+                output="Clipboard access requires the desktop-thread bridge.",
+            )
         try:
-            if self.clipboard is not None:
-                text = await self.clipboard.get_text()
-            else:
-                app = _qt_app()
-                if app is None:
-                    return ToolResult(
-                        success=False,
-                        output="Clipboard is unavailable without the desktop application.",
-                    )
-                text = await asyncio.to_thread(app.clipboard().text)
+            text = await self.clipboard.get_text()
             if len(text) > 8_000:
                 text = text[:8_000] + "… [clipboard truncated at 8,000 characters]"
             return ToolResult(success=True, output=text, data={"text": text})
         except (RuntimeError, OSError) as exc:
-            logger.warning("Clipboard read failed: %s", exc)
-            return ToolResult(success=False, output=f"Clipboard read failed: {exc}")
+            logger.warning("Clipboard read failed (%s)", type(exc).__name__)
+            return ToolResult(success=False, output="Clipboard read failed safely.")
 
 
 class SetClipboardTool(BaseTool):
@@ -73,21 +60,17 @@ class SetClipboardTool(BaseTool):
                 success=False,
                 output="Clipboard text exceeds the 100,000 character limit.",
             )
+        if self.clipboard is None:
+            return ToolResult(
+                success=False,
+                output="Clipboard access requires the desktop-thread bridge.",
+            )
         try:
-            if self.clipboard is not None:
-                await self.clipboard.set_text(text)
-            else:
-                app = _qt_app()
-                if app is None:
-                    return ToolResult(
-                        success=False,
-                        output="Clipboard is unavailable without the desktop application.",
-                    )
-                await asyncio.to_thread(app.clipboard().setText, text)
+            await self.clipboard.set_text(text)
             return ToolResult(success=True, output="Clipboard text updated.")
         except (RuntimeError, OSError) as exc:
-            logger.warning("Clipboard write failed: %s", exc)
-            return ToolResult(success=False, output=f"Clipboard write failed: {exc}")
+            logger.warning("Clipboard write failed (%s)", type(exc).__name__)
+            return ToolResult(success=False, output="Clipboard write failed safely.")
 
 
 class GetSystemInfoTool(BaseTool):
@@ -105,8 +88,8 @@ class GetSystemInfoTool(BaseTool):
                 data=info,
             )
         except (OSError, PermissionError, psutil.Error) as exc:
-            logger.warning("System information unavailable: %s", exc)
-            return ToolResult(success=False, output=f"System information unavailable: {exc}")
+            logger.warning("System information unavailable (%s)", type(exc).__name__)
+            return ToolResult(success=False, output="System information is unavailable.")
 
     @staticmethod
     def _collect() -> dict[str, Any]:
@@ -174,4 +157,7 @@ class OpenUrlTool(BaseTool):
                 else "The default browser did not accept the URL.",
             )
         except (asyncio.TimeoutError, OSError, RuntimeError) as exc:
-            return ToolResult(success=False, output=f"Could not open URL: {exc}")
+            logger.warning("Browser launch failed (%s)", type(exc).__name__)
+            return ToolResult(
+                success=False, output="Could not open the URL in the default browser."
+            )

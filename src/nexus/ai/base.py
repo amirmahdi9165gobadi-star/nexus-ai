@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
@@ -31,6 +32,14 @@ class BaseAIProvider(ABC):
         if on_text and response.text:
             on_text(response.text)
         return response
+
+    @staticmethod
+    def build_image_part(image_base64: str, mime_type: str = "image/jpeg") -> types.Part:
+        """Convert validated base64 image data into the SDK's image part."""
+        return types.Part.from_bytes(
+            data=base64.b64decode(image_base64, validate=True),
+            mime_type=mime_type,
+        )
 
     @abstractmethod
     async def close(self) -> None:

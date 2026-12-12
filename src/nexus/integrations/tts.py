@@ -6,9 +6,15 @@ import os
 import re
 import tempfile
 from pathlib import Path
-import edge_tts
+from types import ModuleType
 
 logger = logging.getLogger("nexus.integrations.tts")
+
+
+def _load_edge_tts() -> ModuleType:
+    import edge_tts
+
+    return edge_tts
 
 
 class TextToSpeechEngine:
@@ -39,12 +45,15 @@ class TextToSpeechEngine:
             descriptor, filename = tempfile.mkstemp(suffix=".mp3")
             output_path = Path(filename)
             os.close(descriptor)
-            communicate = edge_tts.Communicate(cleaned, voice)
+            communicate = _load_edge_tts().Communicate(cleaned, voice)
             await asyncio.wait_for(communicate.save(str(output_path)), timeout=45.0)
             return output_path
         except asyncio.CancelledError:
             if "output_path" in locals():
-                output_path.unlink(missing_ok=True)
+                try:
+                    output_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove cancelled TTS output file")
             raise
         except Exception as exc:
             if "output_path" in locals():

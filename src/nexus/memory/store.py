@@ -16,6 +16,16 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger("nexus.memory.store")
 Role = Literal["user", "assistant", "system", "tool"]
+SENSITIVE_VALUE_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|authorization|bearer|token|password|secret)\s*(?:[:=]\s*|\s+)(?:Bearer\s+)?([^\s,;]+)"
+)
+GEMINI_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+SCHEMA_VERSION = 1
+
+
+def _redact_sensitive_text(text: str) -> str:
+    text = GEMINI_KEY_RE.sub("[REDACTED_API_KEY]", text)
+    return SENSITIVE_VALUE_RE.sub(r"\1=[REDACTED]", text)
 
 
 def _now() -> str:
@@ -63,11 +73,59 @@ class MemoryStore:
         self.max_history = max(1, max_history)
         self._lock = threading.RLock()
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.file_path, check_same_thread=False, timeout=10)
-        self._conn.row_factory = sqlite3.Row
+        self.recovery_backup: Path | None = None
+        self._conn = self._connect()
+        try:
+            self._initialize_database()
+        except sqlite3.DatabaseError as exc:
+            self._conn.close()
+            if not self._looks_corrupt(exc):
+                raise
+            self.recovery_backup = self._preserve_corrupt_database()
+            logger.error("Corrupt conversation database preserved at %s", self.recovery_backup)
+            self._conn = self._connect()
+            self._initialize_database()
+        self._migrate_legacy_json()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.file_path, check_same_thread=False, timeout=10)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    @staticmethod
+    def _looks_corrupt(error: sqlite3.DatabaseError) -> bool:
+        detail = str(error).casefold()
+        return any(
+            marker in detail
+            for marker in (
+                "not a database",
+                "malformed",
+                "disk image is malformed",
+                "file is encrypted",
+                "unsupported file format",
+            )
+        )
+
+    def _preserve_corrupt_database(self) -> Path:
+        backup = self.file_path.with_name(
+            f"{self.file_path.name}.corrupt-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
+        )
+        self.file_path.replace(backup)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{self.file_path}{suffix}")
+            if sidecar.exists():
+                sidecar.replace(Path(f"{backup}{suffix}"))
+        return backup
+
+    def _initialize_database(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
+            current_version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if current_version > SCHEMA_VERSION:
+                raise sqlite3.DatabaseError(
+                    f"Database schema {current_version} is newer than supported {SCHEMA_VERSION}"
+                )
             self._conn.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY, title TEXT NOT NULL,
@@ -86,6 +144,7 @@ class MemoryStore:
                 );
                 CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+            self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._ensure_session()
             active = self._conn.execute(
                 "SELECT value FROM app_state WHERE key='active_session_id'"
@@ -95,7 +154,6 @@ class MemoryStore:
                 "SELECT 1 FROM sessions WHERE id=?", (self._active_session_id,)
             ).fetchone():
                 self._active_session_id = self._ensure_session()
-            self._migrate_legacy_json()
 
     def _ensure_session(self) -> str:
         row = self._conn.execute("SELECT id FROM sessions ORDER BY created_at LIMIT 1").fetchone()
@@ -217,33 +275,38 @@ class MemoryStore:
         tool_name: str | None = None,
         session_id: str | None = None,
     ) -> ChatMessage:
+        content = _redact_sensitive_text(content)
         sid = session_id or self.active_session_id
         now = _now()
         with self._lock:
-            exists = self._conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
-            if not exists:
-                raise KeyError(f"Unknown session: {sid}")
-            self._conn.execute(
-                "INSERT INTO messages(session_id, role, content, timestamp, tool_name) VALUES (?, ?, ?, ?, ?)",
-                (sid, role, content, now, tool_name),
-            )
-            row = self._conn.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
-            title = row["title"]
-            if title == "New Chat" and role == "user":
-                title = " ".join(content.split())[:48] or "New Chat"
-            self._conn.execute(
-                "UPDATE sessions SET title=?, updated_at=? WHERE id=?",
-                (title, now, sid),
-            )
-            excess = self._conn.execute(
-                "SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT -1 OFFSET ?",
-                (sid, self.max_history),
-            ).fetchall()
-            if excess:
-                self._conn.executemany(
-                    "DELETE FROM messages WHERE id=?", [(row["id"],) for row in excess]
+            try:
+                exists = self._conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+                if not exists:
+                    raise KeyError(f"Unknown session: {sid}")
+                self._conn.execute(
+                    "INSERT INTO messages(session_id, role, content, timestamp, tool_name) VALUES (?, ?, ?, ?, ?)",
+                    (sid, role, content, now, tool_name),
                 )
-            self._conn.commit()
+                row = self._conn.execute("SELECT title FROM sessions WHERE id=?", (sid,)).fetchone()
+                title = row["title"]
+                if title == "New Chat" and role == "user":
+                    title = " ".join(content.split())[:48] or "New Chat"
+                self._conn.execute(
+                    "UPDATE sessions SET title=?, updated_at=? WHERE id=?",
+                    (title, now, sid),
+                )
+                excess = self._conn.execute(
+                    "SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT -1 OFFSET ?",
+                    (sid, self.max_history),
+                ).fetchall()
+                if excess:
+                    self._conn.executemany(
+                        "DELETE FROM messages WHERE id=?", [(row["id"],) for row in excess]
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
             return ChatMessage(
                 role=role,
                 content=content,
@@ -258,7 +321,9 @@ class MemoryStore:
         return self.get_messages(session_id, max(0, min(limit, self.max_history)))
 
     def set_fact(self, key: str, value: str, category: str = "general") -> None:
-        key, value, category = key.strip(), value.strip(), category.strip() or "general"
+        key = _redact_sensitive_text(key.strip())
+        value = _redact_sensitive_text(value.strip())
+        category = _redact_sensitive_text(category.strip()) or "general"
         if not key or not value:
             raise ValueError("Fact key and value must not be empty")
         if len(key) > 128 or len(value) > 2_000 or len(category) > 64:
@@ -308,9 +373,9 @@ class MemoryStore:
                     "INSERT INTO facts(key,value,category,updated_at) VALUES(?,?,?,?)",
                     [
                         (
-                            fact.key.strip(),
-                            fact.value.strip(),
-                            fact.category.strip() or "general",
+                            _redact_sensitive_text(fact.key.strip()),
+                            _redact_sensitive_text(fact.value.strip()),
+                            _redact_sensitive_text(fact.category.strip()) or "general",
                             now,
                         )
                         for fact in facts
@@ -353,51 +418,71 @@ class MemoryStore:
         path = self.legacy_path
         if path == self.file_path or not path.exists():
             return
-        marker = self._conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
-        if marker or self._conn.execute("SELECT 1 FROM facts LIMIT 1").fetchone():
-            return
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            sid = self.active_session_id
-            for item in data.get("messages", []):
-                role, content = item.get("role"), item.get("content")
-                if role in ("user", "assistant", "system", "tool") and isinstance(content, str):
-                    self._conn.execute(
-                        "INSERT INTO messages(session_id,role,content,timestamp,tool_name) VALUES(?,?,?,?,?)",
-                        (
-                            sid,
-                            role,
-                            content,
-                            item.get("timestamp", _now()),
-                            item.get("tool_name"),
-                        ),
-                    )
-            facts = data.get("facts", {})
-            if isinstance(facts, dict):
-                for key, value in facts.items():
-                    if isinstance(value, str):
+        with self._lock:
+            marker = self._conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone()
+            if marker or self._conn.execute("SELECT 1 FROM facts LIMIT 1").fetchone():
+                return
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("Legacy memory root must be an object")
+                messages = data.get("messages", [])
+                if not isinstance(messages, list):
+                    raise ValueError("Legacy messages must be a list")
+                sid = self.active_session_id
+                self._conn.execute("BEGIN IMMEDIATE")
+                for item in messages:
+                    if not isinstance(item, dict):
+                        continue
+                    role, content = item.get("role"), item.get("content")
+                    if role in ("user", "assistant", "system", "tool") and isinstance(content, str):
+                        timestamp = item.get("timestamp", _now())
+                        if not isinstance(timestamp, str):
+                            raise ValueError("Legacy message timestamp must be text")
                         self._conn.execute(
-                            "INSERT OR REPLACE INTO facts(key,value,category,updated_at) VALUES(?,?,?,?)",
-                            (str(key), value, "general", _now()),
+                            "INSERT INTO messages(session_id,role,content,timestamp,tool_name) VALUES(?,?,?,?,?)",
+                            (
+                                sid,
+                                role,
+                                _redact_sensitive_text(content),
+                                timestamp,
+                                item.get("tool_name")
+                                if isinstance(item.get("tool_name"), str)
+                                else None,
+                            ),
                         )
-            first_user = next(
-                (
-                    item.get("content", "")
-                    for item in data.get("messages", [])
-                    if item.get("role") == "user"
-                ),
-                "",
-            )
-            if isinstance(first_user, str) and first_user.strip():
-                title = " ".join(first_user.split())[:48]
-                self._conn.execute(
-                    "UPDATE sessions SET title=? WHERE id=? AND title='New Chat'", (title, sid)
+                facts = data.get("facts", {})
+                if isinstance(facts, dict):
+                    for key, value in facts.items():
+                        if isinstance(value, str):
+                            self._conn.execute(
+                                "INSERT OR REPLACE INTO facts(key,value,category,updated_at) VALUES(?,?,?,?)",
+                                (
+                                    str(key)[:128],
+                                    _redact_sensitive_text(value)[:2_000],
+                                    "general",
+                                    _now(),
+                                ),
+                            )
+                first_user = next(
+                    (
+                        item.get("content", "")
+                        for item in messages
+                        if isinstance(item, dict) and item.get("role") == "user"
+                    ),
+                    "",
                 )
-            self._conn.commit()
-            path.rename(path.with_suffix(".json.migrated"))
-            logger.info("Migrated legacy JSON memory into SQLite")
-        except Exception as exc:
-            logger.exception("Legacy memory migration failed: %s", exc)
+                if isinstance(first_user, str) and first_user.strip():
+                    title = " ".join(_redact_sensitive_text(first_user).split())[:48]
+                    self._conn.execute(
+                        "UPDATE sessions SET title=? WHERE id=? AND title='New Chat'", (title, sid)
+                    )
+                self._conn.commit()
+                path.rename(path.with_suffix(".json.migrated"))
+                logger.info("Migrated legacy JSON memory")
+            except Exception as exc:
+                self._conn.rollback()
+                logger.error("Legacy memory migration failed (%s)", type(exc).__name__)
 
     def close(self) -> None:
         with self._lock:

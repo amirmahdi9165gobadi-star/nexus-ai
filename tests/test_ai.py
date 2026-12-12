@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from google.genai import types
+from google.genai.errors import APIError
 
 from nexus.ai.gemini_provider import GeminiProvider
 from nexus.ai.orchestrator import AIOrchestrator
@@ -168,13 +169,17 @@ async def test_gemini_provider_streams_deltas_and_returns_complete_response() ->
 
     class Models:
         async def generate_content_stream(self, **kwargs):
-            for chunk in chunks:
-                yield chunk
+            async def iterate_chunks():
+                for chunk in chunks:
+                    yield chunk
+
+            return iterate_chunks()
 
     provider = object.__new__(GeminiProvider)
     provider.client = SimpleNamespace(aio=SimpleNamespace(models=Models()))
     provider.model_name = "gemini-test"
     provider.timeout_seconds = 5.0
+    provider.max_retries = 0
     provider._active_requests = 0
     provider._retired_clients = []
     deltas: list[str] = []
@@ -184,9 +189,117 @@ async def test_gemini_provider_streams_deltas_and_returns_complete_response() ->
 
 
 @pytest.mark.asyncio
+async def test_gemini_provider_retries_rate_limits_with_exponential_backoff() -> None:
+    response = text_response("Recovered")
+
+    class Models:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_content(self, **kwargs):
+            self.calls += 1
+            if self.calls < 3:
+                raise APIError(429, {"error": {"message": "rate limited"}})
+            return response
+
+    models = Models()
+    provider = object.__new__(GeminiProvider)
+    provider.client = SimpleNamespace(aio=SimpleNamespace(models=models))
+    provider.model_name = "gemini-test"
+    provider.timeout_seconds = 5.0
+    provider.max_retries = 2
+    provider._active_requests = 0
+    provider._retired_clients = []
+    delays: list[int] = []
+
+    async def no_wait(attempt: int) -> None:
+        delays.append(attempt)
+
+    provider._backoff = no_wait
+    generated = await provider.generate_turn([], [])
+    assert generated.text == "Recovered"
+    assert models.calls == 3
+    assert delays == [0, 1]
+    assert provider._active_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_retries_rate_limit_before_first_delta() -> None:
+    chunks = [
+        types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[types.Part.from_text(text="Ready")])
+                )
+            ]
+        )
+    ]
+
+    class Models:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate_content_stream(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise APIError(429, {"error": {"message": "rate limited"}})
+
+            async def iterate_chunks():
+                for chunk in chunks:
+                    yield chunk
+
+            return iterate_chunks()
+
+    models = Models()
+    provider = object.__new__(GeminiProvider)
+    provider.client = SimpleNamespace(aio=SimpleNamespace(models=models))
+    provider.model_name = "gemini-test"
+    provider.timeout_seconds = 5.0
+    provider.max_retries = 2
+    provider._active_requests = 0
+    provider._retired_clients = []
+    waits: list[int] = []
+
+    async def no_wait(attempt: int) -> None:
+        waits.append(attempt)
+
+    provider._backoff = no_wait
+    deltas: list[str] = []
+    result = await provider.generate_turn_stream([], [], on_text=deltas.append)
+    assert result.text == "Ready"
+    assert deltas == ["Ready"]
+    assert models.calls == 2 and waits == [0]
+    assert provider._active_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_gives_safe_invalid_key_error() -> None:
+    with pytest.raises(ValueError, match="valid Gemini API key"):
+        GeminiProvider("not-a-real-key")
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_maps_auth_failure_without_leaking_response_details() -> None:
+    class Models:
+        async def generate_content(self, **kwargs):
+            raise APIError(401, {"error": {"message": "private provider detail"}})
+
+    provider = object.__new__(GeminiProvider)
+    provider.client = SimpleNamespace(aio=SimpleNamespace(models=Models()))
+    provider.model_name = "gemini-test"
+    provider.timeout_seconds = 5.0
+    provider.max_retries = 2
+    provider._active_requests = 0
+    provider._retired_clients = []
+    with pytest.raises(RuntimeError, match="rejected the API key") as error:
+        await provider.generate_turn([], [])
+    assert "private provider detail" not in str(error.value)
+
+
+@pytest.mark.asyncio
 async def test_gemini_provider_live_key_reload_is_loop_safe() -> None:
-    first_key = "AIzaSyUnitTestKey123456789012345"
-    second_key = "AIzaSyReplacementKey12345678901234"
+    first_key = "AIza" + "U" * 32
+    second_key = "AIza" + "R" * 32
     provider = GeminiProvider(first_key, model_name="gemini-test")
     previous_client = provider.client
     await provider.reload_api_key(second_key, model_name="gemini-replacement")

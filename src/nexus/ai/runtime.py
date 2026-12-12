@@ -14,6 +14,10 @@ class AsyncRuntime:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
+    @property
+    def is_running(self) -> bool:
+        return bool(self._loop and self._thread and self._thread.is_alive())
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
@@ -36,7 +40,9 @@ class AsyncRuntime:
             loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         loop.run_until_complete(loop.shutdown_asyncgens())
         try:
-            loop.run_until_complete(loop.shutdown_default_executor(timeout=10.0))
+            loop.run_until_complete(
+                loop.shutdown_default_executor(timeout=10.0)  # type: ignore[call-arg]
+            )
         except TypeError:  # Python 3.11 test environments do not expose the timeout parameter.
             loop.run_until_complete(loop.shutdown_default_executor())
         loop.close()

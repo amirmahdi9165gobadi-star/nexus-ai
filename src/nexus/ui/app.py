@@ -10,7 +10,6 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Coroutine
 
-import markdown
 from PySide6.QtCore import QObject, QUrl, Qt, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -43,6 +42,7 @@ from nexus.security.permissions import (
 from nexus.security.vault import SecretVault
 from nexus.tools.desktop import OpenUrlTool
 from nexus.ui.dialogs import ApiKeyDialog, PermissionConfirmDialog, SettingsDialog
+from nexus.ui.rendering import render_safe_markdown
 
 logger = logging.getLogger("nexus.ui.app")
 
@@ -80,10 +80,10 @@ class AsyncWorker(QObject):
         )
         self.future: concurrent.futures.Future[Any] | None = None
         self._cancel_requested = threading.Event()
-        self.thread = threading.Thread(target=self._run, name="NexusAsyncWorker", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="NexusAsyncWorker", daemon=True)
 
     def start(self) -> None:
-        self.thread.start()
+        self._thread.start()
 
     def _run(self) -> None:
         try:
@@ -110,7 +110,7 @@ class ClipboardBridge(QObject):
 
     request = Signal(str, object)
 
-    def __init__(self, parent: QWidget) -> None:
+    def __init__(self, parent: QObject) -> None:
         super().__init__(parent)
         self.request.connect(self._dispatch)
 
@@ -127,13 +127,15 @@ class ClipboardBridge(QObject):
         result: Any = None
         error: str | None = None
         try:
-            from PySide6.QtGui import QGuiApplication
+            from PySide6.QtWidgets import QApplication
 
-            app = QGuiApplication.instance()
-            if app is None:
+            if QApplication.instance() is None:
                 raise RuntimeError("Desktop clipboard is unavailable")
-            clipboard = app.clipboard()
-            result = clipboard.text() if action == "get" else clipboard.setText(holder["text"])
+            clipboard = QApplication.clipboard()
+            if action == "get":
+                result = clipboard.text()
+            else:
+                clipboard.setText(holder["text"])
         except Exception as exc:
             error = type(exc).__name__
         try:
@@ -217,6 +219,7 @@ class NexusMainWindow(QMainWindow):
             settings,
         )
         self._workers: set[AsyncWorker] = set()
+        self._active_chat_worker: AsyncWorker | None = None
         self._stream_lock = threading.Lock()
         self._stream_buffer = ""
         self._stream_finished = True
@@ -353,11 +356,12 @@ class NexusMainWindow(QMainWindow):
             self._toggle_window()
 
     def _toggle_window(self) -> None:
-        self.hide() if self.isVisible() else (
-            self.showNormal(),
-            self.raise_(),
-            self.activateWindow(),
-        )
+        if self.isVisible():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
 
     def _quit(self) -> None:
         self._quitting = True
@@ -376,9 +380,7 @@ class NexusMainWindow(QMainWindow):
 
     def _append_chat(self, sender: str, text: str, kind: str = "assistant") -> None:
         safe_sender = html.escape(sender)
-        rendered = markdown.markdown(
-            html.escape(text), extensions=["fenced_code", "tables", "nl2br"]
-        )
+        rendered = render_safe_markdown(text)
         css = {
             "user": "#14352f",
             "assistant": "#142033",
@@ -401,6 +403,11 @@ class NexusMainWindow(QMainWindow):
         self.send_btn.setEnabled(not busy)
         self.mic_btn.setEnabled(not busy)
         self.input_box.setEnabled(not busy)
+        self.new_chat_button.setEnabled(not busy)
+        self.settings_button.setEnabled(not busy)
+        self.settings_top.setEnabled(not busy)
+        self.session_list.setEnabled(not busy)
+        self.search.setEnabled(not busy)
         self.cancel_btn.setEnabled(busy)
         self.status_label.setText(f"●  {label}")
         self.status_label.setStyleSheet(
@@ -414,6 +421,8 @@ class NexusMainWindow(QMainWindow):
 
     def _worker_finished(self, worker: AsyncWorker) -> None:
         self._workers.discard(worker)
+        if self._active_chat_worker is worker:
+            self._active_chat_worker = None
         worker.deleteLater()
 
     def _on_send_clicked(self) -> None:
@@ -430,6 +439,9 @@ class NexusMainWindow(QMainWindow):
             self.runtime,
             self.stt.listen_and_transcribe,
             duration_seconds=self.settings.voice_record_seconds,
+            language=None
+            if self.settings.voice_language == "auto"
+            else self.settings.voice_language,
         )
         worker.finished_with_result.connect(
             self._on_voice_transcribed, Qt.ConnectionType.QueuedConnection
@@ -446,6 +458,9 @@ class NexusMainWindow(QMainWindow):
         self._run_ai_prompt(text, speak_reply=self.settings.auto_speak)
 
     def _run_ai_prompt(self, prompt: str, speak_reply: bool) -> None:
+        if self._active_chat_worker is not None and self._active_chat_worker._thread.is_alive():
+            logger.warning("Ignored duplicate chat worker request")
+            return
         self._set_busy(True, "Thinking…")
         with self._stream_lock:
             self._stream_buffer = ""
@@ -463,6 +478,7 @@ class NexusMainWindow(QMainWindow):
             self.memory.active_session_id,
             emit_delta,
         )
+        self._active_chat_worker = worker
         worker.finished_with_result.connect(
             lambda result: self._on_ai_replied(result, speak_reply),
             Qt.ConnectionType.QueuedConnection,
@@ -505,17 +521,36 @@ class NexusMainWindow(QMainWindow):
                 self._stream_card_open = False
             if reply:
                 self._append_chat("NEXUS", reply)
-        self._set_busy(False, "Ready")
-        self._refresh_sessions()
-        if speak_reply and reply:
+        if speak_reply and reply and not self._quitting:
+            self._set_busy(True, "Speaking…")
             worker = AsyncWorker(self.runtime, self.tts.synthesize_to_file, reply)
             worker.finished_with_result.connect(
-                self._play_audio_file, Qt.ConnectionType.QueuedConnection
+                self._on_tts_synthesized, Qt.ConnectionType.QueuedConnection
             )
             worker.failed_with_error.connect(
                 self._on_worker_error, Qt.ConnectionType.QueuedConnection
             )
+            worker.finished.connect(
+                lambda _worker: self._set_busy(False, "Ready") if not self._quitting else None,
+                Qt.ConnectionType.QueuedConnection,
+            )
             self._track(worker)
+        else:
+            self._set_busy(False, "Ready")
+        self._refresh_sessions()
+
+    def _on_tts_synthesized(self, path: Path | None) -> None:
+        if self._quitting:
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove late TTS output during shutdown")
+            return
+        if path is None or not path.is_file():
+            self._append_chat("Notice", "Speech synthesis failed or returned no audio.", "error")
+            return
+        self._play_audio_file(path)
 
     def _play_audio_file(self, path: Path | None) -> None:
         if path and path.exists():
@@ -538,10 +573,11 @@ class NexusMainWindow(QMainWindow):
         self._cleanup_audio_file()
 
     def cancel_background_work(self) -> None:
+        self._quitting = True
         for worker in tuple(self._workers):
             worker.cancel()
         for worker in tuple(self._workers):
-            worker.thread.join(timeout=1.0)
+            worker._thread.join(timeout=1.0)
 
     def _audio_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
         if status in (
@@ -585,8 +621,10 @@ class NexusMainWindow(QMainWindow):
         if dialog.exec() == dialog.DialogCode.Accepted:
             self.orchestrator.provider.model_name = self.settings.model_name  # type: ignore[attr-defined]
             self.tts.voices = self.settings.tts_voices
-            self.stt.model_size = self.settings.whisper_model_size
-            self.stt._model = None
+            self.stt.configure(
+                model_size=self.settings.whisper_model_size,
+                input_device=self.settings.microphone_device,
+            )
             self._refresh_sessions()
 
     def _refresh_sessions(self, *_: object) -> None:

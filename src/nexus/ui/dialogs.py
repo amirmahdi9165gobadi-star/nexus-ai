@@ -151,6 +151,18 @@ class SettingsDialog(QDialog):
         self.api_key_button = QPushButton("Update API key…")
         self.api_key_button.clicked.connect(self._edit_key)
         form.addRow("Credential", self.api_key_button)
+        local_api_note = QLabel(
+            "The optional loopback API requires a bearer token and is not used by the desktop chat UI."
+        )
+        local_api_note.setWordWrap(True)
+        form.addRow(local_api_note)
+        self.local_api_token_button = QPushButton("Copy local API bearer token")
+        self.local_api_token_button.clicked.connect(self._copy_local_api_token)
+        form.addRow("Local API", self.local_api_token_button)
+        self.local_api_warning = QLabel("")
+        self.local_api_warning.setWordWrap(True)
+        self.local_api_warning.setStyleSheet("color:#ffb45b")
+        form.addRow(self.local_api_warning)
         tabs.addTab(api, "API & Model")
 
         perm = QWidget()
@@ -188,6 +200,30 @@ class SettingsDialog(QDialog):
         self.record_time = QSpinBox()
         self.record_time.setRange(2, 30)
         self.record_time.setValue(round(settings.voice_record_seconds))
+        self.voice_language = QComboBox()
+        for label, language in (
+            ("Auto detect", "auto"),
+            ("Persian", "fa"),
+            ("Turkish", "tr"),
+            ("English", "en"),
+        ):
+            self.voice_language.addItem(label, language)
+        self.voice_language.setCurrentIndex(
+            max(0, self.voice_language.findData(settings.voice_language))
+        )
+        self.microphone = QComboBox()
+        self.microphone.addItem("System default microphone", None)
+        try:
+            from nexus.integrations.stt import SpeechToTextEngine
+
+            for index, device_name in SpeechToTextEngine.list_input_devices():
+                self.microphone.addItem(f"{device_name} (device {index})", index)
+        except Exception:
+            self.microphone.setToolTip(
+                "Audio device enumeration is unavailable; the system default will be used."
+            )
+        selected_device = self.microphone.findData(settings.microphone_device)
+        self.microphone.setCurrentIndex(max(0, selected_device))
         self.voices: dict[str, QComboBox] = {}
         voice_options = {
             "fa": ["fa-IR-DilaraNeural", "fa-IR-FaridNeural"],
@@ -208,6 +244,8 @@ class SettingsDialog(QDialog):
         vform.addRow("Auto-speak replies", self.auto_speak)
         vform.addRow("Whisper model", self.whisper)
         vform.addRow("Recording duration (seconds)", self.record_time)
+        vform.addRow("Speech recognition language", self.voice_language)
+        vform.addRow("Microphone input", self.microphone)
         tabs.addTab(voice, "Voice")
 
         buttons = QDialogButtonBox(
@@ -221,6 +259,21 @@ class SettingsDialog(QDialog):
         dialog = ApiKeyDialog(self.vault, self)
         dialog.key_saved.connect(self.key_saved.emit)
         dialog.exec()
+
+    def _copy_local_api_token(self) -> None:
+        try:
+            from PySide6.QtWidgets import QApplication
+
+            if QApplication.instance() is None:
+                raise RuntimeError("Desktop clipboard is unavailable")
+            QApplication.clipboard().setText(self.vault.get_or_create_local_api_token())
+            self.local_api_warning.setText(
+                "Bearer token copied to the clipboard. Treat it like a password."
+            )
+        except Exception:
+            self.local_api_warning.setText(
+                "Could not retrieve the API token from the OS credential vault; the local API remains disabled."
+            )
 
     def _load_facts(self) -> None:
         self.facts.setPlainText(
@@ -265,6 +318,8 @@ class SettingsDialog(QDialog):
             self.settings.auto_speak = self.auto_speak.currentIndex() == 1
             self.settings.whisper_model_size = self.whisper.currentText()
             self.settings.voice_record_seconds = float(self.record_time.value())
+            self.settings.voice_language = str(self.voice_language.currentData())
+            self.settings.microphone_device = self.microphone.currentData()
             self.settings.tts_voices = voices
             for name, box in self.policy_boxes.items():
                 self.permissions.set_policy(name, box.currentData())

@@ -58,6 +58,51 @@ def test_facts_crud_and_category(tmp_path: Path) -> None:
     store.close()
 
 
+def test_corrupt_database_is_preserved_and_reinitialized(tmp_path: Path) -> None:
+    db = tmp_path / "broken.db"
+    corrupt_bytes = b"not a valid SQLite database"
+    db.write_bytes(corrupt_bytes)
+    store = MemoryStore(db)
+    assert store.recovery_backup is not None
+    assert store.recovery_backup.read_bytes() == corrupt_bytes
+    store.add_message("user", "Recovery created a fresh database")
+    assert store.get_recent_messages()[0].content == "Recovery created a fresh database"
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    store.close()
+
+
+def test_memory_redacts_credentials_before_persisting(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "nexus.db")
+    secret = "AIza" + "S" * 32
+    stored = store.add_message("user", f"api_key={secret} password=hunter2")
+    assert secret not in stored.content
+    assert "hunter2" not in stored.content
+    persisted = store._conn.execute("SELECT content FROM messages").fetchone()[0]
+    assert secret not in persisted and "hunter2" not in persisted
+    store.set_fact("service", "Authorization: Bearer local-token-secret")
+    assert "local-token-secret" not in store.get_all_facts()["service"]
+    store.close()
+
+
+def test_legacy_json_import_rolls_back_partial_failure(tmp_path: Path) -> None:
+    legacy = tmp_path / "memory.json"
+    legacy.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": "first message"},
+                    {"role": "assistant", "content": "second", "timestamp": {"bad": "type"}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = MemoryStore(legacy)
+    assert store.get_messages() == []
+    assert legacy.exists()
+    store.close()
+
+
 def test_legacy_json_migration_is_safe_and_idempotent(tmp_path: Path) -> None:
     legacy = tmp_path / "memory.json"
     legacy.write_text(

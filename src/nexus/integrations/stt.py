@@ -22,13 +22,35 @@ class SpeechToTextEngine:
         model_size: str = "base",
         device: str = "cpu",
         compute_type: str = "int8",
+        input_device: int | None = None,
     ) -> None:
         self.model_size = model_size
         self.device = device
         self.compute_type = compute_type
+        self.input_device = input_device
         self._model: WhisperModel | None = None
         self._model_lock = threading.Lock()
         self.sample_rate = 16000
+
+    def configure(self, model_size: str, input_device: int | None) -> None:
+        """Apply voice settings without invalidating a model used by an in-flight call."""
+        with self._model_lock:
+            if self.model_size != model_size:
+                self.model_size = model_size
+                self._model = None
+            self.input_device = input_device
+
+    @staticmethod
+    def list_input_devices() -> list[tuple[int, str]]:
+        """Query audio hardware only when the user opens microphone settings."""
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        return [
+            (index, str(device["name"]))
+            for index, device in enumerate(devices)
+            if int(device.get("max_input_channels", 0)) > 0
+        ]
 
     def _get_model(self) -> WhisperModel:
         if self._model is None:
@@ -55,6 +77,7 @@ class SpeechToTextEngine:
             samplerate=self.sample_rate,
             channels=1,
             dtype="float32",
+            device=self.input_device,
         )
         sd.wait()
         return recording.flatten()
