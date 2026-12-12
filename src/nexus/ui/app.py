@@ -220,6 +220,7 @@ class NexusMainWindow(QMainWindow):
         )
         self._workers: set[AsyncWorker] = set()
         self._active_chat_worker: AsyncWorker | None = None
+        self.quick_access_hotkeys_changed: Callable[[], None] | None = None
         self._stream_lock = threading.Lock()
         self._stream_buffer = ""
         self._stream_finished = True
@@ -618,6 +619,8 @@ class NexusMainWindow(QMainWindow):
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.vault, self.permissions, self.memory, self.settings, self)
         dialog.key_saved.connect(self._reload_api_key)
+        if self.quick_access_hotkeys_changed is not None:
+            dialog.hotkeys_changed.connect(self.quick_access_hotkeys_changed)
         if dialog.exec() == dialog.DialogCode.Accepted:
             self.orchestrator.provider.model_name = self.settings.model_name  # type: ignore[attr-defined]
             self.tts.voices = self.settings.tts_voices

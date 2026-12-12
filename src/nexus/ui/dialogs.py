@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -116,9 +117,10 @@ class PermissionConfirmDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Tabbed settings for model, permissions, long-term memory and voice."""
+    """Tabbed settings for model, permissions, long-term memory, voice and hotkeys."""
 
     key_saved = Signal(str)
+    hotkeys_changed = Signal()
 
     def __init__(
         self,
@@ -248,6 +250,26 @@ class SettingsDialog(QDialog):
         vform.addRow("Microphone input", self.microphone)
         tabs.addTab(voice, "Voice")
 
+        hotkeys = QWidget()
+        hform = QFormLayout(hotkeys)
+        self.palette_hotkey_enabled = QCheckBox("Enable command palette")
+        self.palette_hotkey_enabled.setChecked(settings.command_palette_enabled)
+        self.palette_hotkey = QLineEdit(settings.command_palette_hotkey)
+        self.palette_hotkey.setPlaceholderText("Alt+Space")
+        hform.addRow(self.palette_hotkey_enabled, self.palette_hotkey)
+        self.quick_actions_enabled = QCheckBox("Enable selected-text quick actions")
+        self.quick_actions_enabled.setChecked(settings.quick_actions_enabled)
+        self.quick_actions_hotkey = QLineEdit(settings.quick_actions_hotkey)
+        self.quick_actions_hotkey.setPlaceholderText("Ctrl+Shift+N")
+        hform.addRow(self.quick_actions_enabled, self.quick_actions_hotkey)
+        hotkey_note = QLabel(
+            "Use modifier+key combinations (for example Alt+Space or Ctrl+Shift+N). "
+            "Unavailable or conflicting Windows hotkeys are logged and will not crash NEXUS."
+        )
+        hotkey_note.setWordWrap(True)
+        hform.addRow(hotkey_note)
+        tabs.addTab(hotkeys, "Quick Access")
+
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
@@ -321,8 +343,13 @@ class SettingsDialog(QDialog):
             self.settings.voice_language = str(self.voice_language.currentData())
             self.settings.microphone_device = self.microphone.currentData()
             self.settings.tts_voices = voices
+            self.settings.command_palette_enabled = self.palette_hotkey_enabled.isChecked()
+            self.settings.command_palette_hotkey = self.palette_hotkey.text().strip()
+            self.settings.quick_actions_enabled = self.quick_actions_enabled.isChecked()
+            self.settings.quick_actions_hotkey = self.quick_actions_hotkey.text().strip()
             for name, box in self.policy_boxes.items():
                 self.permissions.set_policy(name, box.currentData())
+            self.hotkeys_changed.emit()
             self.accept()
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Settings not saved", str(exc))
