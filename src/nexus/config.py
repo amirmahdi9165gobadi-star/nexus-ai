@@ -11,6 +11,19 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("nexus.config")
+PROVIDER_DEFAULTS: dict[str, dict[str, object]] = {
+    "gemini": {"enabled": True, "base_url": "", "model": "gemini-2.5-flash"},
+    "openai_compat": {
+        "enabled": False,
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+    },
+    "ollama": {
+        "enabled": False,
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "llama3.2:3b",
+    },
+}
 
 
 def get_app_data_dir() -> Path:
@@ -214,6 +227,102 @@ class AppSettings:
     @voice_record_seconds.setter
     def voice_record_seconds(self, value: float) -> None:
         self.set("voice_record_seconds", float(value))
+
+    def get_provider_config(self, provider: str) -> dict[str, object]:
+        provider_id = provider.strip().casefold()
+        if provider_id not in PROVIDER_DEFAULTS:
+            raise ValueError("Unknown AI provider")
+        defaults = dict(PROVIDER_DEFAULTS[provider_id])
+        stored = self._data.get("provider_configs")
+        if isinstance(stored, dict) and isinstance(stored.get(provider_id), dict):
+            for key in defaults:
+                value = stored[provider_id].get(key)
+                if isinstance(value, type(defaults[key])):
+                    defaults[key] = value
+        return defaults
+
+    def set_provider_config(self, provider: str, values: dict[str, object]) -> None:
+        provider_id = provider.strip().casefold()
+        defaults = PROVIDER_DEFAULTS.get(provider_id)
+        if defaults is None:
+            raise ValueError("Unknown AI provider")
+        normalized: dict[str, object] = {}
+        for key, default in defaults.items():
+            value = values.get(key, self.get_provider_config(provider_id)[key])
+            if not isinstance(value, type(default)):
+                raise ValueError(f"Invalid provider setting: {key}")
+            if key in {"model", "base_url"} and isinstance(value, str):
+                value = value.strip()
+                if key == "model" and not value:
+                    raise ValueError("Provider model cannot be blank")
+                if key == "base_url" and provider_id != "gemini" and not value:
+                    raise ValueError("Provider endpoint cannot be blank")
+                if len(value) > 2048:
+                    raise ValueError("Provider setting exceeds maximum length")
+            normalized[key] = value
+        configs = self._data.get("provider_configs")
+        all_configs = dict(configs) if isinstance(configs, dict) else {}
+        all_configs[provider_id] = normalized
+        self.set("provider_configs", all_configs)
+
+    @property
+    def primary_provider(self) -> str:
+        value = self._data.get("primary_provider", "gemini")
+        return value if isinstance(value, str) and value in PROVIDER_DEFAULTS else "gemini"
+
+    @primary_provider.setter
+    def primary_provider(self, value: str) -> None:
+        if value not in PROVIDER_DEFAULTS:
+            raise ValueError("Unsupported primary provider")
+        self.set("primary_provider", value)
+
+    @property
+    def fallback_order(self) -> list[str]:
+        raw = self._data.get("fallback_order", ["openai_compat", "ollama"])
+        if not isinstance(raw, list):
+            return ["openai_compat", "ollama"]
+        valid = [item for item in raw if isinstance(item, str) and item in PROVIDER_DEFAULTS]
+        return list(dict.fromkeys(valid))
+
+    @fallback_order.setter
+    def fallback_order(self, value: list[str]) -> None:
+        if any(item not in PROVIDER_DEFAULTS for item in value):
+            raise ValueError("Fallback order contains an unknown provider")
+        self.set("fallback_order", list(dict.fromkeys(value)))
+
+    @property
+    def fast_provider(self) -> str:
+        value = self._data.get("fast_provider", "ollama")
+        return value if isinstance(value, str) and value in PROVIDER_DEFAULTS else "ollama"
+
+    @fast_provider.setter
+    def fast_provider(self, value: str) -> None:
+        if value not in PROVIDER_DEFAULTS:
+            raise ValueError("Unsupported fast-mode provider")
+        self.set("fast_provider", value)
+
+    @property
+    def fast_mode_enabled(self) -> bool:
+        return bool(self._data.get("fast_mode_enabled", False))
+
+    @fast_mode_enabled.setter
+    def fast_mode_enabled(self, value: bool) -> None:
+        self.set("fast_mode_enabled", bool(value))
+
+    @property
+    def provider_timeout_seconds(self) -> float:
+        value = self._data.get("provider_timeout_seconds", 45.0)
+        try:
+            result = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 45.0
+        return min(max(result, 1.0), 300.0)
+
+    @provider_timeout_seconds.setter
+    def provider_timeout_seconds(self, value: float) -> None:
+        if not 1 <= value <= 300:
+            raise ValueError("Provider timeout must be between 1 and 300 seconds")
+        self.set("provider_timeout_seconds", float(value))
 
     @property
     def command_palette_enabled(self) -> bool:

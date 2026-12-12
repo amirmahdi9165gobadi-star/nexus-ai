@@ -6,10 +6,12 @@ import concurrent.futures
 import sys
 
 import uvicorn
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from nexus.ai.gemini_provider import GeminiProvider
 from nexus.ai.orchestrator import AIOrchestrator
+from nexus.ai.provider_factory import build_enabled_providers
+from nexus.ai.router import ProviderRouter
 from nexus.ai.runtime import AsyncRuntime
 from nexus.backend.server import create_app
 from nexus.config import AppSettings, config, logger
@@ -19,7 +21,7 @@ from nexus.memory.store import MemoryStore
 from nexus.security.permissions import PermissionManager
 from nexus.security.vault import SecretVault, SecretVaultError
 from nexus.tools.registry import ToolRegistry
-from nexus.ui.app import ClipboardBridge, NexusMainWindow, PermissionBridge
+from nexus.ui.app import AsyncWorker, ClipboardBridge, NexusMainWindow, PermissionBridge
 from nexus.ui.command_palette import CommandPalette
 from nexus.ui.dialogs import ApiKeyDialog
 from nexus.ui.hotkeys import GlobalHotkeyManager
@@ -33,19 +35,22 @@ def main() -> int:
 
     settings = AppSettings(config.settings_file)
     vault = SecretVault()
-    if not vault.has_gemini_api_key():
-        dialog = ApiKeyDialog(vault)
+    primary_provider_name = settings.primary_provider
+    if primary_provider_name != "ollama" and not vault.get_provider_api_key(primary_provider_name):
+        dialog = ApiKeyDialog(vault, provider=primary_provider_name)
         if dialog.exec() != ApiKeyDialog.DialogCode.Accepted:
-            QMessageBox.critical(None, "Exit", "A Gemini API key is required to start NEXUS AI.")
+            QMessageBox.critical(
+                None,
+                "Exit",
+                f"A secure API key for {primary_provider_name} is required to start NEXUS AI.",
+            )
+            return 1
+        if not vault.get_provider_api_key(primary_provider_name):
+            QMessageBox.critical(None, "Credential error", "No valid provider key is available.")
             return 1
 
-    api_key = vault.get_gemini_api_key()
-    if not api_key:
-        QMessageBox.critical(None, "Credential error", "No valid Gemini API key is available.")
-        return 1
-
     memory: MemoryStore | None = None
-    provider: GeminiProvider | None = None
+    provider: ProviderRouter | None = None
     runtime: AsyncRuntime | None = None
     window: NexusMainWindow | None = None
     server: uvicorn.Server | None = None
@@ -64,10 +69,15 @@ def main() -> int:
         permissions = PermissionManager(config.permissions_file)
         clipboard_bridge = ClipboardBridge(qt_app)
         registry = ToolRegistry(permissions, memory, clipboard_bridge)
-        provider = GeminiProvider(
-            api_key=api_key,
-            model_name=settings.model_name,
-            timeout_seconds=config.request_timeout_seconds,
+        configured_providers, fallback_order, fast_provider = build_enabled_providers(
+            settings, vault
+        )
+        provider = ProviderRouter(
+            configured_providers,
+            settings.primary_provider,
+            fallback_order,
+            fast_provider,
+            settings.provider_timeout_seconds,
         )
         orchestrator = AIOrchestrator(provider, registry, memory, config.max_tool_iterations)
         stt = SpeechToTextEngine(
@@ -132,6 +142,31 @@ def main() -> int:
 
         register_hotkeys()
         window.quick_access_hotkeys_changed = register_hotkeys
+
+        async def reload_provider_router() -> None:
+            new_providers, new_fallbacks, new_fast_provider = build_enabled_providers(
+                settings, vault
+            )
+            await provider.reload(
+                new_providers,
+                settings.primary_provider,
+                new_fallbacks,
+                new_fast_provider,
+                settings.provider_timeout_seconds,
+            )
+
+        def reconfigure_providers() -> None:
+            worker = AsyncWorker(runtime, reload_provider_router)
+            worker.failed_with_error.connect(window._on_worker_error)
+            worker.finished_with_result.connect(
+                lambda _result: window._append_chat(
+                    "Settings", "Provider routing updated.", "tool"
+                ),
+                Qt.ConnectionType.QueuedConnection,
+            )
+            window._track(worker)
+
+        window.provider_settings_changed = reconfigure_providers
 
         if local_api_token:
             server = uvicorn.Server(

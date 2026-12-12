@@ -221,6 +221,7 @@ class NexusMainWindow(QMainWindow):
         self._workers: set[AsyncWorker] = set()
         self._active_chat_worker: AsyncWorker | None = None
         self.quick_access_hotkeys_changed: Callable[[], None] | None = None
+        self.provider_settings_changed: Callable[[], None] | None = None
         self._stream_lock = threading.Lock()
         self._stream_buffer = ""
         self._stream_finished = True
@@ -601,28 +602,23 @@ class NexusMainWindow(QMainWindow):
         dialog.key_saved.connect(self._reload_api_key)
         dialog.exec()
 
-    def _reload_api_key(self, api_key: str) -> None:
-        update_provider_key = getattr(self.orchestrator.provider, "update_api_key", None)
-        if not callable(update_provider_key):
-            self._on_worker_error("The configured AI provider does not support credential reload.")
-            return
-        worker = AsyncWorker(self.runtime, update_provider_key, api_key)
-        worker.finished_with_result.connect(
-            lambda _result: self._append_chat(
-                "Settings", "API key securely saved and provider reloaded.", "tool"
-            ),
-            Qt.ConnectionType.QueuedConnection,
-        )
-        worker.failed_with_error.connect(self._on_worker_error, Qt.ConnectionType.QueuedConnection)
-        self._track(worker)
+    def _reload_api_key(self, _api_key: str) -> None:
+        """Rebuild adapters from vault references; never forward or log key material."""
+        if self.provider_settings_changed is not None:
+            self.provider_settings_changed()
+        else:
+            self._on_worker_error("Provider reconfiguration is unavailable.")
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.vault, self.permissions, self.memory, self.settings, self)
         dialog.key_saved.connect(self._reload_api_key)
         if self.quick_access_hotkeys_changed is not None:
             dialog.hotkeys_changed.connect(self.quick_access_hotkeys_changed)
-        if dialog.exec() == dialog.DialogCode.Accepted:
-            self.orchestrator.provider.model_name = self.settings.model_name  # type: ignore[attr-defined]
+        if self.provider_settings_changed is not None:
+            dialog.provider_settings_changed.connect(self.provider_settings_changed)
+        result = dialog.exec()
+        dialog.wait_for_provider_tests()
+        if result == dialog.DialogCode.Accepted:
             self.tts.voices = self.settings.tts_voices
             self.stt.configure(
                 model_size=self.settings.whisper_model_size,

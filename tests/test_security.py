@@ -48,6 +48,11 @@ def test_vault_keyring_and_environment_fallback(
     assert vault.get_gemini_api_key() == key
     monkeypatch.setenv("GEMINI_API_KEY", "not-a-real-key")
     assert vault.get_gemini_api_key() is None
+    vault.set_provider_api_key("openai_compat", "mock-provider-key")
+    assert vault.get_provider_api_key("openai_compat") == "mock-provider-key"
+    assert ("test", "provider_api_key_openai_compat") in storage
+    assert vault.delete_provider_api_key("openai_compat")
+    assert vault.get_provider_api_key("openai_compat") is None
     with pytest.raises(ValueError):
         vault.set_gemini_api_key("invalid")
 

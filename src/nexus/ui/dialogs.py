@@ -2,51 +2,106 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from PySide6.QtCore import Qt, Signal
+import logging
+from typing import Any
+
+from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
+from nexus.ai.base import ProviderError
+from nexus.ai.provider_factory import create_provider
 from nexus.config import AppSettings
 from nexus.memory.store import MemoryFact, MemoryStore
 from nexus.security.permissions import PermissionManager, PermissionPolicy, PermissionRequest
 from nexus.security.vault import SecretVault
 
+logger = logging.getLogger("nexus.ui.dialogs")
+PROVIDER_LABELS = {
+    "gemini": "Google Gemini",
+    "openai_compat": "OpenAI-compatible (DeepSeek / OpenRouter / Groq / custom)",
+    "ollama": "Ollama (local)",
+}
+
+
+class ProviderTestWorker(QThread):
+    finished_test = Signal(str, bool, str)
+
+    def __init__(self, provider_name: str, provider: Any, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.provider_name = provider_name
+        self.provider = provider
+
+    async def _test_and_close(self) -> tuple[bool, str]:
+        try:
+            connected = await self.provider.test_connection()
+            message = "Connection successful." if connected else "Provider did not respond."
+            return bool(connected), message
+        except ProviderError as exc:
+            return False, str(exc)
+        except Exception as exc:
+            logger.warning("Provider connection test failed (%s)", type(exc).__name__)
+            return False, f"Connection test failed ({type(exc).__name__})."
+        finally:
+            try:
+                await self.provider.close()
+            except Exception as exc:
+                logger.debug("Test adapter cleanup failed (%s)", type(exc).__name__)
+
+    def run(self) -> None:
+        success, message = asyncio.run(self._test_and_close())
+        self.finished_test.emit(self.provider_name, success, message)
+
 
 class ApiKeyDialog(QDialog):
     key_saved = Signal(str)
 
-    def __init__(self, vault: SecretVault, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        vault: SecretVault,
+        parent: QWidget | None = None,
+        provider: str = "gemini",
+    ) -> None:
         super().__init__(parent)
         self.vault = vault
-        self.setWindowTitle("Gemini API key")
+        self.provider = provider
+        self.provider_label = PROVIDER_LABELS.get(provider, provider)
+        self.setWindowTitle(f"{self.provider_label} API key")
         self.setMinimumWidth(440)
         layout = QVBoxLayout(self)
         title = QLabel(
-            "Enter your Google Gemini API key. It is stored in the OS credential vault, never in app settings."
+            f"Enter your {self.provider_label} API key. It is stored in the OS credential vault, never in app settings."
         )
         title.setWordWrap(True)
         layout.addWidget(title)
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_input.setPlaceholderText("AIza…")
+        self.key_input.setPlaceholderText("API key (stored securely)")
         layout.addWidget(self.key_input)
+        fallback_note = (
+            " GEMINI_API_KEY is supported as a retrieval fallback." if provider == "gemini" else ""
+        )
         note = QLabel(
-            "On Windows this uses Windows Credential Locker. GEMINI_API_KEY is supported as a fallback."
+            "On Windows this uses Windows Credential Locker; keys are never written to settings."
+            + fallback_note
         )
         note.setWordWrap(True)
         note.setStyleSheet("color: #91a0b5")
@@ -61,7 +116,7 @@ class ApiKeyDialog(QDialog):
     def _on_save(self) -> None:
         raw_key = self.key_input.text().strip()
         try:
-            self.vault.set_gemini_api_key(raw_key)
+            self.vault.set_provider_api_key(self.provider, raw_key)
             self.key_saved.emit(raw_key)
             self.accept()
         except ValueError as exc:
@@ -121,6 +176,7 @@ class SettingsDialog(QDialog):
 
     key_saved = Signal(str)
     hotkeys_changed = Signal()
+    provider_settings_changed = Signal()
 
     def __init__(
         self,
@@ -166,6 +222,81 @@ class SettingsDialog(QDialog):
         self.local_api_warning.setStyleSheet("color:#ffb45b")
         form.addRow(self.local_api_warning)
         tabs.addTab(api, "API & Model")
+
+        provider_page = QWidget()
+        provider_root = QVBoxLayout(provider_page)
+        provider_scroll = QScrollArea()
+        provider_scroll.setWidgetResizable(True)
+        provider_content = QWidget()
+        provider_layout = QVBoxLayout(provider_content)
+        route_form = QFormLayout()
+        self.primary_provider = QComboBox()
+        self.fallback_provider = QLineEdit(", ".join(settings.fallback_order))
+        self.fast_mode = QCheckBox("Use selected lightweight model for Fast Mode requests")
+        self.fast_mode.setChecked(settings.fast_mode_enabled)
+        self.fast_provider = QComboBox()
+        self.provider_timeout = QSpinBox()
+        self.provider_timeout.setRange(1, 300)
+        self.provider_timeout.setValue(round(settings.provider_timeout_seconds))
+        for name, label in PROVIDER_LABELS.items():
+            self.primary_provider.addItem(label, name)
+            self.fast_provider.addItem(label, name)
+        self.primary_provider.setCurrentIndex(
+            max(0, self.primary_provider.findData(settings.primary_provider))
+        )
+        self.fast_provider.setCurrentIndex(
+            max(0, self.fast_provider.findData(settings.fast_provider))
+        )
+        route_form.addRow("Primary provider", self.primary_provider)
+        route_form.addRow("Ordered fallback IDs", self.fallback_provider)
+        route_form.addRow(self.fast_mode, self.fast_provider)
+        route_form.addRow("Per-provider timeout (seconds)", self.provider_timeout)
+        provider_layout.addLayout(route_form)
+        self.provider_controls: dict[str, dict[str, QWidget]] = {}
+        self._provider_test_workers: dict[str, ProviderTestWorker] = {}
+        for name, label in PROVIDER_LABELS.items():
+            values = settings.get_provider_config(name)
+            group = QGroupBox(label)
+            form = QFormLayout(group)
+            enabled = QCheckBox("Enable in provider chain")
+            enabled.setChecked(bool(values["enabled"]))
+            model = QLineEdit(str(values["model"]))
+            endpoint = QLineEdit(str(values["base_url"]))
+            endpoint.setPlaceholderText(
+                "Default endpoint" if name == "gemini" else "https://… or http://127.0.0.1:11434/v1"
+            )
+            api_key = QLineEdit()
+            api_key.setEchoMode(QLineEdit.EchoMode.Password)
+            api_key.setPlaceholderText("Leave empty to keep the key in the OS vault")
+            test_button = QPushButton("Test Connection")
+            result_label = QLabel("")
+            result_row = QHBoxLayout()
+            result_row.addWidget(test_button)
+            result_row.addWidget(result_label, 1)
+            form.addRow("Enabled", enabled)
+            form.addRow("Model", model)
+            form.addRow("Base URL", endpoint)
+            if name != "ollama":
+                form.addRow("API key (optional update)", api_key)
+            else:
+                api_key.setEnabled(False)
+            form.addRow("Connection", result_row)
+            provider_layout.addWidget(group)
+            self.provider_controls[name] = {
+                "enabled": enabled,
+                "model": model,
+                "endpoint": endpoint,
+                "api_key": api_key,
+                "test": test_button,
+                "status": result_label,
+            }
+            test_button.clicked.connect(
+                lambda _checked=False, provider_name=name: self._test_provider(provider_name)
+            )
+        provider_layout.addStretch(1)
+        provider_scroll.setWidget(provider_content)
+        provider_root.addWidget(provider_scroll)
+        tabs.addTab(provider_page, "Providers & Fallback")
 
         perm = QWidget()
         pform = QFormLayout(perm)
@@ -297,6 +428,67 @@ class SettingsDialog(QDialog):
                 "Could not retrieve the API token from the OS credential vault; the local API remains disabled."
             )
 
+    def _test_provider(self, provider_name: str) -> None:
+        if (
+            provider_name in self._provider_test_workers
+            and self._provider_test_workers[provider_name].isRunning()
+        ):
+            return
+        controls = self.provider_controls[provider_name]
+        status = controls["status"]
+        assert isinstance(status, QLabel)
+        status.setText("Testing…")
+        try:
+            model = controls["model"]
+            endpoint = controls["endpoint"]
+            key_field = controls["api_key"]
+            assert isinstance(model, QLineEdit)
+            assert isinstance(endpoint, QLineEdit)
+            assert isinstance(key_field, QLineEdit)
+            config_override = {
+                "model": model.text().strip(),
+                "base_url": endpoint.text().strip(),
+            }
+            key = key_field.text().strip() or None
+            adapter = create_provider(
+                provider_name,
+                self.settings,
+                self.vault,
+                api_key_override=key,
+                config_override=config_override,
+            )
+        except Exception as exc:
+            status.setText(f"Not ready: {exc}")
+            return
+        worker = ProviderTestWorker(provider_name, adapter, self)
+        worker.finished_test.connect(
+            self._provider_test_finished, Qt.ConnectionType.QueuedConnection
+        )
+        worker.finished.connect(
+            lambda name=provider_name: self._provider_test_complete(name),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._provider_test_workers[provider_name] = worker
+        worker.start()
+
+    def _provider_test_finished(self, provider_name: str, success: bool, message: str) -> None:
+        controls = self.provider_controls.get(provider_name)
+        if controls:
+            status = controls["status"]
+            if isinstance(status, QLabel):
+                status.setText(message)
+                status.setStyleSheet("color:#55d6a5" if success else "color:#ffb45b")
+
+    def _provider_test_complete(self, provider_name: str) -> None:
+        worker = self._provider_test_workers.pop(provider_name, None)
+        if worker is not None:
+            worker.deleteLater()
+
+    def wait_for_provider_tests(self) -> None:
+        for worker in tuple(self._provider_test_workers.values()):
+            if worker.isRunning():
+                worker.wait()
+
     def _load_facts(self) -> None:
         self.facts.setPlainText(
             "\n".join(f"{f.key} | {f.value} | {f.category}" for f in self.memory.get_fact_records())
@@ -343,6 +535,39 @@ class SettingsDialog(QDialog):
             self.settings.voice_language = str(self.voice_language.currentData())
             self.settings.microphone_device = self.microphone.currentData()
             self.settings.tts_voices = voices
+            self.settings.primary_provider = str(self.primary_provider.currentData())
+            self.settings.fallback_order = [
+                item.strip() for item in self.fallback_provider.text().split(",") if item.strip()
+            ]
+            self.settings.fast_mode_enabled = self.fast_mode.isChecked()
+            self.settings.fast_provider = str(self.fast_provider.currentData())
+            self.settings.provider_timeout_seconds = float(self.provider_timeout.value())
+            for provider_name, controls in self.provider_controls.items():
+                enabled = controls["enabled"]
+                provider_model = controls["model"]
+                endpoint = controls["endpoint"]
+                api_key = controls["api_key"]
+                assert isinstance(enabled, QCheckBox)
+                assert isinstance(provider_model, QLineEdit)
+                assert isinstance(endpoint, QLineEdit)
+                assert isinstance(api_key, QLineEdit)
+                provider_model_name = provider_model.text().strip()
+                if not provider_model_name:
+                    raise ValueError(f"{PROVIDER_LABELS[provider_name]} model cannot be blank")
+                self.settings.set_provider_config(
+                    provider_name,
+                    {
+                        "enabled": enabled.isChecked(),
+                        "model": provider_model_name,
+                        "base_url": endpoint.text().strip(),
+                    },
+                )
+                if provider_name == "gemini":
+                    self.settings.model_name = provider_model_name
+                entered_key = api_key.text().strip()
+                if entered_key:
+                    self.vault.set_provider_api_key(provider_name, entered_key)
+                    api_key.clear()
             self.settings.command_palette_enabled = self.palette_hotkey_enabled.isChecked()
             self.settings.command_palette_hotkey = self.palette_hotkey.text().strip()
             self.settings.quick_actions_enabled = self.quick_actions_enabled.isChecked()
@@ -350,6 +575,7 @@ class SettingsDialog(QDialog):
             for name, box in self.policy_boxes.items():
                 self.permissions.set_policy(name, box.currentData())
             self.hotkeys_changed.emit()
+            self.provider_settings_changed.emit()
             self.accept()
         except (ValueError, OSError) as exc:
             QMessageBox.warning(self, "Settings not saved", str(exc))

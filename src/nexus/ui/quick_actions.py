@@ -180,6 +180,7 @@ class QuickActionsPopup(QWidget):
             session_id=self.session_id(),
             allow_tools=False,
             include_context=False,
+            fast_mode=True,
         )
 
     def _on_delta(self, text: str) -> None:

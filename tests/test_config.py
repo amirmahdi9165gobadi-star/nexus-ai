@@ -30,6 +30,28 @@ def test_app_settings_persist_without_credentials(tmp_path: Path) -> None:
     assert "api_key" not in path.read_text(encoding="utf-8").lower()
 
 
+def test_provider_routing_settings_persist_without_keys(tmp_path: Path) -> None:
+    settings_path = tmp_path / "settings.json"
+    settings = AppSettings(settings_path)
+    settings.primary_provider = "openai_compat"
+    settings.fallback_order = ["ollama", "gemini"]
+    settings.fast_mode_enabled = True
+    settings.fast_provider = "ollama"
+    settings.provider_timeout_seconds = 17.0
+    settings.set_provider_config(
+        "openai_compat",
+        {"enabled": True, "base_url": "https://api.example.test/v1", "model": "test-model"},
+    )
+    data = settings_path.read_text(encoding="utf-8")
+    assert "api_key" not in data and "mock-key" not in data
+    loaded = AppSettings(settings_path)
+    assert loaded.primary_provider == "openai_compat"
+    assert loaded.fallback_order == ["ollama", "gemini"]
+    assert loaded.fast_mode_enabled and loaded.fast_provider == "ollama"
+    assert loaded.provider_timeout_seconds == 17.0
+    assert loaded.get_provider_config("openai_compat")["model"] == "test-model"
+
+
 def test_failed_settings_write_rolls_back_in_memory_value(monkeypatch, tmp_path: Path) -> None:
     settings = AppSettings(tmp_path / "settings.json")
     monkeypatch.setattr(settings, "_save", lambda: (_ for _ in ()).throw(OSError("disk error")))

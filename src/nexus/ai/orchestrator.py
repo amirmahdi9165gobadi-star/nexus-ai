@@ -86,6 +86,7 @@ class AIOrchestrator:
         *,
         allow_tools: bool = True,
         include_context: bool = True,
+        fast_mode: bool = False,
     ) -> dict[str, Any]:
         cleaned_prompt = user_message.strip()
         if not cleaned_prompt:
@@ -111,7 +112,11 @@ class AIOrchestrator:
         tools_used: list[str] = []
 
         for _ in range(self.max_iterations):
-            generate_stream = getattr(self.provider, "generate_turn_stream", None)
+            generate_stream = getattr(
+                self.provider,
+                "generate_turn_stream_fast" if fast_mode else "generate_turn_stream",
+                None,
+            )
             if callable(generate_stream):
                 response = await generate_stream(
                     contents,
@@ -120,9 +125,12 @@ class AIOrchestrator:
                     on_text,
                 )
             else:
-                response = await self.provider.generate_turn(
-                    contents, declarations, system_instruction
+                generate_turn = getattr(
+                    self.provider,
+                    "generate_turn_fast" if fast_mode else "generate_turn",
+                    self.provider.generate_turn,
                 )
+                response = await generate_turn(contents, declarations, system_instruction)
                 if on_text and response.text:
                     on_text(response.text)
 
