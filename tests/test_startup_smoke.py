@@ -10,7 +10,18 @@ from nexus.backend.server import create_app
 
 
 PACKAGE_EXPORTS = {
-    "nexus.ai": {"AIOrchestrator", "GeminiProvider"},
+    "nexus.ai": {
+        "AIOrchestrator",
+        "BaseAIProvider",
+        "GeminiProvider",
+        "ProviderAuthError",
+        "ProviderError",
+        "ProviderInvalidRequestError",
+        "ProviderRateLimitError",
+        "ProviderRouter",
+        "ProviderTimeoutError",
+        "ProviderUnavailableError",
+    },
     "nexus.integrations": {"SpeechToTextEngine", "TextToSpeechEngine"},
     "nexus.security": {"PermissionManager", "PermissionPolicy", "PermissionRequest", "SecretVault"},
     "nexus.tools": {"BaseTool", "ToolResult", "ToolRegistry"},

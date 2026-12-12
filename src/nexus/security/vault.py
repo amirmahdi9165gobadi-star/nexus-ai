@@ -11,6 +11,10 @@ logger = logging.getLogger("nexus.security.vault")
 SERVICE_NAME = "NexusAI_Desktop_Assistant"
 GEMINI_KEY_ACCOUNT = "gemini_api_key"
 LOCAL_API_TOKEN_ACCOUNT = "local_api_bearer_token"
+PROVIDER_KEY_ACCOUNTS = {
+    "gemini": GEMINI_KEY_ACCOUNT,
+    "openai_compat": "provider_api_key_openai_compat",
+}
 
 
 class SecretVaultError(Exception):
@@ -60,6 +64,52 @@ class SecretVault:
             return True
         except Exception as exc:
             logger.warning("Credential deletion failed (%s)", type(exc).__name__)
+            return False
+
+    def set_provider_api_key(self, provider: str, api_key: str) -> None:
+        """Persist a provider BYOK credential only in the OS credential vault."""
+        provider_id = provider.strip().casefold()
+        account = PROVIDER_KEY_ACCOUNTS.get(provider_id)
+        if account is None:
+            raise ValueError("This provider does not accept a stored API key")
+        cleaned = api_key.strip()
+        if provider_id == "gemini":
+            self.set_gemini_api_key(cleaned)
+            return
+        if not cleaned or len(cleaned) > 4096 or any(ord(char) < 32 for char in cleaned):
+            raise ValueError("API key is empty or contains invalid characters")
+        try:
+            keyring.set_password(self.service_name, account, cleaned)
+        except Exception as exc:
+            logger.error("Provider credential storage failed (%s)", type(exc).__name__)
+            raise SecretVaultError("Could not store provider credentials in the OS vault.") from exc
+
+    def get_provider_api_key(self, provider: str) -> str | None:
+        provider_id = provider.strip().casefold()
+        account = PROVIDER_KEY_ACCOUNTS.get(provider_id)
+        if account is None:
+            return None
+        if provider_id == "gemini":
+            return self.get_gemini_api_key()
+        try:
+            value = keyring.get_password(self.service_name, account)
+        except Exception as exc:
+            logger.warning("Provider credential lookup failed (%s)", type(exc).__name__)
+            return None
+        return value if value and len(value) <= 4096 else None
+
+    def delete_provider_api_key(self, provider: str) -> bool:
+        provider_id = provider.strip().casefold()
+        account = PROVIDER_KEY_ACCOUNTS.get(provider_id)
+        if account is None:
+            return False
+        if provider_id == "gemini":
+            return self.delete_gemini_api_key()
+        try:
+            keyring.delete_password(self.service_name, account)
+            return True
+        except Exception as exc:
+            logger.warning("Provider credential deletion failed (%s)", type(exc).__name__)
             return False
 
     def get_or_create_local_api_token(self) -> str:
