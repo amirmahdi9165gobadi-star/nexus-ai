@@ -12,7 +12,7 @@ from typing import Any, Callable, Coroutine
 
 import markdown
 from PySide6.QtCore import QObject, QUrl, Qt, Signal
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QPushButton,
-    QShortcut,
     QStyle,
     QSystemTrayIcon,
     QTextBrowser,
@@ -367,8 +366,9 @@ class NexusMainWindow(QMainWindow):
 
     def _append_chat(self, sender: str, text: str, kind: str = "assistant") -> None:
         safe_sender = html.escape(sender)
-        safe_text = html.escape(text).replace("\n", "<br>")
-        rendered = markdown.markdown(safe_text, extensions=["fenced_code", "tables", "nl2br"])
+        rendered = markdown.markdown(
+            html.escape(text), extensions=["fenced_code", "tables", "nl2br"]
+        )
         css = {
             "user": "#14352f",
             "assistant": "#142033",
