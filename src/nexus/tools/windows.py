@@ -1,94 +1,115 @@
-from __future__ import annotations
+"""Window-management tools with bounded blocking Windows API work."""
 
+from __future__ import annotations
+import asyncio
 import logging
 from typing import Any
-import pygetwindow as gw
+
+try:
+    import pygetwindow as gw
+except (ImportError, NotImplementedError):  # PyGetWindow has no non-Windows backend.
+    gw = None  # type: ignore[assignment]
 from nexus.tools.base import BaseTool, ToolResult
 
 logger = logging.getLogger("nexus.tools.windows")
 
 
+async def _windows() -> list[Any]:
+    if gw is None:
+        raise OSError("Window management is supported only on Windows")
+    return await asyncio.wait_for(asyncio.to_thread(gw.getAllWindows), timeout=8.0)
+
+
 class ListWindowsTool(BaseTool):
     name = "list_windows"
-    description = "دریافت لیست عناوین پنجره‌های باز فعلی در دسکتاپ ویندوز."
+    description = (
+        "List visible desktop window titles. Elevated windows may be hidden by Windows security."
+    )
     requires_confirmation = False
     parameters_schema = {"type": "object", "properties": {}}
 
     async def execute(self, **kwargs: Any) -> ToolResult:
         try:
-            titles = [w.title.strip() for w in gw.getAllWindows() if w.title and w.title.strip()]
-            unique_titles = list(dict.fromkeys(titles))
-            if not unique_titles:
-                return ToolResult(success=True, output="هیچ پنجره فعالی یافت نشد.", data={"windows": []})
-            formatted = "\n".join(f"- {t}" for t in unique_titles)
+            titles = list(
+                dict.fromkeys(
+                    w.title.strip() for w in await _windows() if w.title and w.title.strip()
+                )
+            )
             return ToolResult(
                 success=True,
-                output=f"پنجره‌های باز فعلی:\n{formatted}",
-                data={"windows": unique_titles},
+                output="No visible windows found."
+                if not titles
+                else "Open windows:\n" + "\n".join(f"- {title}" for title in titles),
+                data={"windows": titles},
             )
-        except Exception as exc:
-            logger.error("خطا در دریافت لیست پنجره‌ها: %s", exc)
-            return ToolResult(success=False, output=f"خطا در خواندن پنجره‌ها: {exc}")
+        except (OSError, PermissionError, asyncio.TimeoutError, RuntimeError) as exc:
+            logger.warning("Could not enumerate windows (%s)", type(exc).__name__)
+            return ToolResult(success=False, output=f"Unable to read window list: {exc}")
 
 
 class FocusWindowTool(BaseTool):
     name = "focus_window"
-    description = "آوردن یک پنجره باز به جلو (Active/Focus) با جستجوی بخشی از عنوان آن."
+    description = "Bring a visible desktop window to the foreground by part of its title."
     requires_confirmation = False
     parameters_schema = {
         "type": "object",
-        "properties": {
-            "title_query": {
-                "type": "string",
-                "description": "بخشی از عنوان پنجره مورد نظر.",
-            }
-        },
+        "properties": {"title_query": {"type": "string"}},
         "required": ["title_query"],
     }
 
     async def execute(self, title_query: str, **kwargs: Any) -> ToolResult:
-        query = title_query.strip().lower()
+        query = title_query.strip().casefold()
         if not query:
-            return ToolResult(success=False, output="عنوان پنجره نمی‌تواند خالی باشد.")
+            return ToolResult(success=False, output="Window title query cannot be empty.")
         try:
-            matches = [w for w in gw.getAllWindows() if w.title and query in w.title.lower()]
+            matches = [w for w in await _windows() if w.title and query in w.title.casefold()]
             if not matches:
-                return ToolResult(success=False, output=f"پنجره‌ای با عنوان '{title_query}' پیدا نشد.")
+                return ToolResult(
+                    success=False, output=f"No visible window matches '{title_query}'."
+                )
             win = matches[0]
-            if win.isMinimized:
-                win.restore()
-            win.activate()
-            return ToolResult(success=True, output=f"پنجره '{win.title}' فعال شد.")
-        except Exception as exc:
-            logger.error("خطا در فعال‌سازی پنجره '%s': %s", title_query, exc)
-            return ToolResult(success=False, output=f"عدم توانایی در فعال کردن پنجره: {exc}")
+            await asyncio.wait_for(asyncio.to_thread(self._activate, win), timeout=8.0)
+            return ToolResult(success=True, output=f"Window '{win.title}' activated.")
+        except (OSError, PermissionError, asyncio.TimeoutError, RuntimeError) as exc:
+            logger.warning("Window activation failed (%s)", type(exc).__name__)
+            return ToolResult(
+                success=False,
+                output=f"Could not activate the window; it may be elevated or unavailable: {exc}",
+            )
+
+    @staticmethod
+    def _activate(win: Any) -> None:
+        if win.isMinimized:
+            win.restore()
+        win.activate()
 
 
 class CloseWindowTool(BaseTool):
     name = "close_window"
-    description = "بستن یک پنجره باز با جستجوی عنوان آن."
+    description = "Request closure of a visible desktop window by part of its title."
     requires_confirmation = True
     parameters_schema = {
         "type": "object",
-        "properties": {
-            "title_query": {
-                "type": "string",
-                "description": "بخشی از عنوان پنجره‌ای که باید بسته شود.",
-            }
-        },
+        "properties": {"title_query": {"type": "string"}},
         "required": ["title_query"],
     }
 
     async def execute(self, title_query: str, **kwargs: Any) -> ToolResult:
-        query = title_query.strip().lower()
+        query = title_query.strip().casefold()
+        if not query:
+            return ToolResult(success=False, output="Window title query cannot be empty.")
         try:
-            matches = [w for w in gw.getAllWindows() if w.title and query in w.title.lower()]
+            matches = [w for w in await _windows() if w.title and query in w.title.casefold()]
             if not matches:
-                return ToolResult(success=False, output=f"پنجره‌ای با عنوان '{title_query}' پیدا نشد.")
+                return ToolResult(
+                    success=False, output=f"No visible window matches '{title_query}'."
+                )
             win = matches[0]
-            title = win.title
-            win.close()
-            return ToolResult(success=True, output=f"دستور بستن پنجره '{title}' ارسال شد.")
-        except Exception as exc:
-            logger.error("خطا در بستن پنجره '%s': %s", title_query, exc)
-            return ToolResult(success=False, output=f"خطا هنگام بستن پنجره: {exc}")
+            await asyncio.wait_for(asyncio.to_thread(win.close), timeout=8.0)
+            return ToolResult(success=True, output=f"Close request sent to '{win.title}'.")
+        except (OSError, PermissionError, asyncio.TimeoutError, RuntimeError) as exc:
+            logger.warning("Window close failed (%s)", type(exc).__name__)
+            return ToolResult(
+                success=False,
+                output=f"Could not close the window; it may be elevated or unavailable: {exc}",
+            )

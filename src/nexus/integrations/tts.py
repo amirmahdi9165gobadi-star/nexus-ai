@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -34,13 +36,21 @@ class TextToSpeechEngine:
         voice = self.voices.get(lang, self.voices["en"])
 
         try:
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-            output_path = Path(tmp.name)
-            tmp.close()
-
+            descriptor, filename = tempfile.mkstemp(suffix=".mp3")
+            output_path = Path(filename)
+            os.close(descriptor)
             communicate = edge_tts.Communicate(cleaned, voice)
-            await communicate.save(str(output_path))
+            await asyncio.wait_for(communicate.save(str(output_path)), timeout=45.0)
             return output_path
+        except asyncio.CancelledError:
+            if "output_path" in locals():
+                output_path.unlink(missing_ok=True)
+            raise
         except Exception as exc:
-            logger.error("خطا در تولید صدای TTS: %s", exc)
+            if "output_path" in locals():
+                try:
+                    output_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove failed TTS output file")
+            logger.error("TTS synthesis failed (%s)", type(exc).__name__)
             return None

@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import os
 import keyring
-from keyring.errors import KeyringError
 
 logger = logging.getLogger("nexus.security.vault")
 
@@ -31,27 +30,33 @@ class SecretVault:
         try:
             keyring.set_password(self.service_name, GEMINI_KEY_ACCOUNT, cleaned)
             logger.info("کلید Gemini API با موفقیت در Windows Credential Locker ذخیره شد.")
-        except KeyringError as exc:
-            logger.error("خطا در ذخیره کلید در keyring: %s", exc)
-            raise SecretVaultError(f"ذخیره کلید در سیستم ناموفق بود: {exc}") from exc
+        except Exception as exc:
+            logger.error("Secure credential storage failed (%s)", type(exc).__name__)
+            raise SecretVaultError(
+                "Could not store the credential in the operating-system vault."
+            ) from exc
 
     def get_gemini_api_key(self) -> str | None:
         try:
             stored = keyring.get_password(self.service_name, GEMINI_KEY_ACCOUNT)
-            if stored and stored.strip():
+            if stored and self.validate_gemini_key(stored.strip()):
                 return stored.strip()
-        except KeyringError as exc:
-            logger.warning("خواندن از keyring با خطا مواجه شد، بررسی متغیر محیطی: %s", exc)
+        except Exception as exc:
+            logger.warning(
+                "Credential vault unavailable (%s); checking environment fallback",
+                type(exc).__name__,
+            )
 
         env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        return env_key if env_key else None
+        return env_key if self.validate_gemini_key(env_key) else None
 
     def delete_gemini_api_key(self) -> bool:
         try:
             keyring.delete_password(self.service_name, GEMINI_KEY_ACCOUNT)
             logger.info("کلید Gemini API از مخزن امن حذف شد.")
             return True
-        except KeyringError:
+        except Exception as exc:
+            logger.warning("Credential deletion failed (%s)", type(exc).__name__)
             return False
 
     def has_gemini_api_key(self) -> bool:

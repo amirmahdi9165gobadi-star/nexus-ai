@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
+from typing import Annotated
 from nexus.ai.orchestrator import AIOrchestrator
 from nexus.config import config
 
@@ -10,12 +11,13 @@ logger = logging.getLogger("nexus.backend.server")
 
 
 class ChatRequest(BaseModel):
-    message: str
+    message: Annotated[str, StringConstraints(min_length=1, max_length=20_000)]
+    session_id: str | None = None
 
 
 class ChatResponse(BaseModel):
     reply: str
-    tools_used: list[str] = []
+    tools_used: list[str] = Field(default_factory=list)
 
 
 def create_app(orchestrator: AIOrchestrator) -> FastAPI:
@@ -28,14 +30,16 @@ def create_app(orchestrator: AIOrchestrator) -> FastAPI:
     @app.post("/chat", response_model=ChatResponse)
     async def chat_endpoint(req: ChatRequest) -> ChatResponse:
         try:
-            result = await orchestrator.process_message(req.message)
+            result = await orchestrator.process_message(req.message, req.session_id)
             return ChatResponse(
                 reply=result["reply"],
                 tools_used=result.get("tools_used", []),
             )
         except Exception as exc:
-            logger.error("خطا در پردازش درخواست /chat: %s", exc)
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+            logger.error("Chat request failed (%s)", type(exc).__name__)
+            raise HTTPException(
+                status_code=500, detail="The chat request could not be completed."
+            ) from exc
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:

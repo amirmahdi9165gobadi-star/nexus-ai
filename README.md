@@ -1,153 +1,59 @@
 # NEXUS AI
 
-A production-ready Windows Desktop AI Assistant built with **Python 3.12+**, **PySide6**, **FastAPI**, and the **Google Gemini API**.
+A local-first Windows desktop AI assistant built with Python 3.12+, PySide6, FastAPI, and Google's Gemini API.
 
-## Features
+## Capabilities
 
-- **Modern Desktop UI (PySide6):** Floating/dockable assistant interface with system tray integration, voice controls, and permission confirmation dialogs.
-- **FastAPI Backend Server:** Local asynchronous REST/WebSocket API server powering the AI orchestrator and tool execution.
-- **Gemini AI Integration:** Powered by `google-genai` with structured tool calling, streaming responses, and extensible AI provider abstraction.
-- **Voice Input & Output:** Local speech-to-text via `faster-whisper` (`sounddevice` + `numpy`) and natural text-to-speech via `edge-tts`.
-- **Windows Automation & Vision:**
-  - Launch and manage applications (`src/nexus/tools/apps.py`)
-  - Window management with `pygetwindow` (`src/nexus/tools/windows.py`)
-  - Screen capture with `mss` and `Pillow` (`src/nexus/tools/screen.py`)
-- **Security & Permissions:**
-  - Encrypted credential storage using Windows Credential Locker via `keyring` (`src/nexus/security/vault.py`)
-  - Granular tool permission policies & user confirmation (`src/nexus/security/permissions.py`)
-- **Persistent Memory:** Local conversation and context store (`src/nexus/memory/store.py`).
-- **Extensible Plugin System:** Easily add custom tools via `BaseTool` and `ToolRegistry`.
+- **Cyber-dark desktop workspace:** collapsible session sidebar, search, rename/delete, Markdown/code rendering, Persian RTL and English/Turkish LTR, cancelable requests, status indicator, tray toggle, and settings.
+- **One asyncio runtime:** desktop work and the local FastAPI server share a persistent background loop; provider and shared memory state are not recreated across per-request event loops.
+- **Persistent memory:** SQLite in WAL mode, multi-session chat history, auto-titles, search, history trimming, long-term facts, and safe one-time migration from the previous `memory.json` format.
+- **Gemini tools:** permission-gated app launch, window management, screen capture, clipboard read/write, system status, validated HTTP(S) links, and long-term memory facts.
+- **Voice:** local faster-whisper transcription and edge-tts speech output, with configurable recording length, models, voices, and automatic reply speech.
+- **Credentials and permissions:** Gemini credentials use the OS keyring (Windows Credential Locker on Windows) with `GEMINI_API_KEY` as a validated fallback. Policies support allow, ask, and deny; confirmations offer allow/deny once and always.
+- **Local API:** FastAPI `/health`, `/chat`, and `/ws`, bound to loopback by default.
 
-## Architecture
+The current Gemini request path returns completed turns rather than token-by-token UI streaming. Request cancellation, network timeouts, and the full tool-calling loop are supported.
 
-```
-+---------------------------------------------------------------+
-|                     PySide6 Desktop UI                        |
-|            (app.py, dialogs.py, Voice I/O Triggers)           |
-+-------------------------------+-------------------------------+
-                                | HTTP / WebSocket (httpx)
-                                v
-+---------------------------------------------------------------+
-|                    FastAPI Backend Server                     |
-|                        (server.py)                            |
-+-------------------------------+-------------------------------+
-                                |
-                                v
-+---------------------------------------------------------------+
-|                       AI Orchestrator                         |
-|         (orchestrator.py, gemini_provider.py, memory)         |
-+---------------+-------------------------------+---------------+
-                |                               |
-                v                               v
-+-------------------------------+-------------------------------+
-|    Security & Permissions     |         Tool Registry         |
-|  (vault.py, permissions.py)   | (apps, windows, screen, etc.) |
-+-------------------------------+-------------------------------+
-```
+## Requirements and installation
 
-## Project Structure
+- Windows 10/11 and Python 3.12+
+- A Gemini API key from Google AI Studio
 
-```text
-nexus-ai/
-├── README.md
-├── pyproject.toml
-├── nexus.spec
-├── src/
-│   └── nexus/
-│       ├── __init__.py
-│       ├── config.py
-│       ├── main.py
-│       ├── ai/
-│       │   ├── __init__.py
-│       │   ├── base.py
-│       │   ├── gemini_provider.py
-│       │   └── orchestrator.py
-│       ├── backend/
-│       │   ├── __init__.py
-│       │   └── server.py
-│       ├── integrations/
-│       │   ├── __init__.py
-│       │   ├── stt.py
-│       │   └── tts.py
-│       ├── memory/
-│       │   ├── __init__.py
-│       │   └── store.py
-│       ├── security/
-│       │   ├── __init__.py
-│       │   ├── permissions.py
-│       │   └── vault.py
-│       ├── tools/
-│       │   ├── __init__.py
-│       │   ├── apps.py
-│       │   ├── base.py
-│       │   ├── registry.py
-│       │   ├── screen.py
-│       │   └── windows.py
-│       └── ui/
-│           ├── __init__.py
-│           ├── app.py
-│           └── dialogs.py
-└── tests/
-    ├── __init__.py
-    ├── test_memory.py
-    ├── test_security.py
-    └── test_tools.py
-```
-
-## Installation & Running
-
-### Prerequisites
-
-- Windows 10/11
-- Python 3.12 or higher
-- A Google Gemini API key
-
-### Setup
-
-```bash
-git clone https://github.com/amirmahdi9165gobadi-star/nexus-ai.git
-cd nexus-ai
+```powershell
 python -m venv .venv
-.venv\Scripts\activate
+.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -e ".[dev]"
-```
-
-### Run the Application
-
-```bash
 python -m nexus.main
 ```
 
-### Run Tests
+The first launch asks for a key and stores it in the operating-system credential vault. You may instead define `GEMINI_API_KEY` before launch. Keys are not stored in JSON settings or application logs.
 
-```bash
-pytest
+## Local data
+
+The application stores its database, settings, permissions, and rotating logs below `%LOCALAPPDATA%\NexusAI`. SQLite uses WAL mode. Existing `memory.json` files are preserved as `.json.migrated` after a successful import. Chat and memory data remain on the local computer; Gemini requests are sent to Google's API.
+
+## Tests, lint, and packaging
+
+```powershell
+python -m compileall -q src tests
+ruff check src tests
+ruff format --check src tests
+pytest -v
+pyinstaller --clean --noconfirm nexus.spec
 ```
 
-## Creating a Plugin (Custom Tool)
+The Windows CI workflow runs these checks on Python 3.12 and publishes `dist/NexusAI.exe` as a workflow artifact.
 
-1. Subclass `BaseTool` in `src/nexus/tools/`:
+## Project layout
 
-```python
-from nexus.tools.base import BaseTool, ToolResult
-
-class MyCustomTool(BaseTool):
-    name = "my_custom_tool"
-    description = "Performs a custom desktop action."
-    requires_confirmation = False
-
-    async def execute(self, **kwargs) -> ToolResult:
-        return ToolResult(success=True, output="Action completed")
+```text
+src/nexus/
+  ai/            Provider abstraction, Gemini integration, orchestrator, async runtime
+  backend/       Local FastAPI endpoints
+  integrations/  Whisper STT and edge-tts
+  memory/        SQLite sessions, messages, search, and user facts
+  security/      Tool policies and OS credential vault
+  tools/         Windows, screen, clipboard, system, URL, and memory tools
+  ui/            PySide6 application and dialogs
 ```
-
-2. Register your tool in `ToolRegistry` (`src/nexus/tools/registry.py`).
-
-## Windows Packaging (PyInstaller)
-
-Build a standalone Windows executable (`NexusAI.exe`) using the included `nexus.spec`:
-
-```bash
-pyinstaller nexus.spec
-```
-
-The compiled executable will be available at `dist/NexusAI.exe`.

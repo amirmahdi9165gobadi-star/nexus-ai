@@ -1,6 +1,6 @@
-"""Security package for credential vault and permission management."""
+"""Credential vault and permission management interfaces."""
 
-from nexus.security.permissions import PermissionLevel, PermissionManager
+from nexus.security.permissions import PermissionManager, PermissionPolicy
 from nexus.security.vault import SecretVault
 
-__all__ = ["PermissionLevel", "PermissionManager", "SecretVault"]
+__all__ = ["PermissionManager", "PermissionPolicy", "SecretVault"]

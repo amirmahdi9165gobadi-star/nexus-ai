@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from enum import Enum
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -32,6 +33,13 @@ class PermissionManager:
         "close_window": PermissionPolicy.ASK,
         "focus_window": PermissionPolicy.ALLOW,
         "list_windows": PermissionPolicy.ALLOW,
+        "get_clipboard": PermissionPolicy.ASK,
+        "set_clipboard": PermissionPolicy.ASK,
+        "get_system_info": PermissionPolicy.ALLOW,
+        "open_url": PermissionPolicy.ASK,
+        "remember_fact": PermissionPolicy.ALLOW,
+        "forget_fact": PermissionPolicy.ALLOW,
+        "recall_facts": PermissionPolicy.ALLOW,
     }
 
     def __init__(
@@ -41,6 +49,7 @@ class PermissionManager:
     ) -> None:
         self.storage_path = storage_path
         self.confirmation_callback = confirmation_callback
+        self._lock = threading.RLock()
         self._policies: dict[str, PermissionPolicy] = dict(self.DEFAULT_POLICIES)
         self._load()
 
@@ -65,13 +74,20 @@ class PermissionManager:
         except Exception as exc:
             logger.error("خطا در ذخیره فایل مجوزها: %s", exc)
 
+    @property
+    def policies(self) -> dict[str, PermissionPolicy]:
+        with self._lock:
+            return dict(self._policies)
+
     def get_policy(self, tool_name: str) -> PermissionPolicy:
-        return self._policies.get(tool_name, PermissionPolicy.ASK)
+        with self._lock:
+            return self._policies.get(tool_name, PermissionPolicy.ASK)
 
     def set_policy(self, tool_name: str, policy: PermissionPolicy) -> None:
-        self._policies[tool_name] = policy
-        self._save()
-        logger.info("سیاست دسترسی ابزار '%s' به '%s' تغییر کرد.", tool_name, policy.value)
+        with self._lock:
+            self._policies[tool_name] = PermissionPolicy(policy)
+            self._save()
+        logger.info("Policy updated for tool '%s' to '%s'.", tool_name, policy.value)
 
     async def authorize(
         self,
@@ -90,7 +106,8 @@ class PermissionManager:
 
         if self.confirmation_callback is None:
             logger.warning(
-                "ابزار '%s' نیاز به تایید دارد اما callback رابط کاربری متصل نیست.", tool_name
+                "ابزار '%s' نیاز به تایید دارد اما callback رابط کاربری متصل نیست.",
+                tool_name,
             )
             return False
 
@@ -99,6 +116,14 @@ class PermissionManager:
             description=description,
             arguments=arguments or {},
         )
-        approved = await self.confirmation_callback(req)
-        logger.info("نتیجه تایید کاربر برای ابزار '%s': %s", tool_name, approved)
-        return approved
+        try:
+            approved = await self.confirmation_callback(req)
+        except Exception as exc:
+            logger.warning(
+                "Permission confirmation failed for '%s' (%s)",
+                tool_name,
+                type(exc).__name__,
+            )
+            return False
+        logger.info("Permission decision for tool '%s': %s", tool_name, approved)
+        return bool(approved)

@@ -1,4 +1,4 @@
-"""Desktop automation and system tools package."""
+"""Desktop automation and system tools."""
 
 from nexus.tools.base import BaseTool, ToolResult
 from nexus.tools.registry import ToolRegistry, create_default_registry

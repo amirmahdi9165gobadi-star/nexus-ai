@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexus-ai"
-version = "1.0.0"
+version = "2.0.0"
 description = "Production-ready Windows Desktop AI Assistant built with Python 3.12+, PySide6, FastAPI, and Gemini API"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,14 +22,17 @@ dependencies = [
     "edge-tts>=6.1.12",
     "sounddevice>=0.4.7",
     "numpy>=1.26.4",
-    "httpx>=0.27.0",
+    "httpx>=0.27.0,<1.0",
+    "psutil>=6.0.0,<8.0",
+    "Markdown>=3.7,<4.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
-    "pyinstaller>=6.10.0",
+    "pyinstaller>=6.10.0,<7.0",
+    "ruff>=0.8.0,<1.0",
 ]
 
 [project.scripts]
@@ -38,7 +41,15 @@ nexus-ai = "nexus.main:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]

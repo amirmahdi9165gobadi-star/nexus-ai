@@ -1,13 +1,7 @@
-"""AI providers and orchestration package for NEXUS AI."""
+"""Model provider and orchestration APIs."""
 
-from nexus.ai.base import AIProvider, AIResponse, ToolCall
+from nexus.ai.base import BaseAIProvider
 from nexus.ai.gemini_provider import GeminiProvider
-from nexus.ai.orchestrator import Orchestrator
+from nexus.ai.orchestrator import AIOrchestrator
 
-__all__ = [
-    "AIProvider",
-    "AIResponse",
-    "GeminiProvider",
-    "Orchestrator",
-    "ToolCall",
-]
+__all__ = ["AIOrchestrator", "BaseAIProvider", "GeminiProvider"]

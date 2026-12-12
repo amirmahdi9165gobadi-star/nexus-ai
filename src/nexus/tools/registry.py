@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 from nexus.security.permissions import PermissionManager
@@ -7,13 +8,28 @@ from nexus.tools.apps import LaunchAppTool
 from nexus.tools.base import BaseTool, ToolResult
 from nexus.tools.screen import CaptureScreenTool
 from nexus.tools.windows import CloseWindowTool, FocusWindowTool, ListWindowsTool
+from nexus.tools.desktop import (
+    GetClipboardTool,
+    GetSystemInfoTool,
+    OpenUrlTool,
+    SetClipboardTool,
+)
+from nexus.tools.facts import ForgetFactTool, RecallFactsTool, RememberFactTool
+from nexus.memory.store import MemoryStore
 
 logger = logging.getLogger("nexus.tools.registry")
 
 
 class ToolRegistry:
-    def __init__(self, permission_manager: PermissionManager) -> None:
+    def __init__(
+        self,
+        permission_manager: PermissionManager,
+        memory: MemoryStore | None = None,
+        clipboard: Any | None = None,
+    ) -> None:
         self.permission_manager = permission_manager
+        self.memory = memory
+        self.clipboard = clipboard
         self._tools: dict[str, BaseTool] = {}
         self._register_defaults()
 
@@ -24,7 +40,19 @@ class ToolRegistry:
             FocusWindowTool(),
             CloseWindowTool(),
             CaptureScreenTool(),
+            GetClipboardTool(self.clipboard),
+            SetClipboardTool(self.clipboard),
+            GetSystemInfoTool(),
+            OpenUrlTool(),
         ]
+        if self.memory is not None:
+            default_tools.extend(
+                [
+                    RememberFactTool(self.memory),
+                    ForgetFactTool(self.memory),
+                    RecallFactsTool(self.memory),
+                ]
+            )
         for tool in default_tools:
             self.register(tool)
 
@@ -59,5 +87,28 @@ class ToolRegistry:
                 output=f"اجرای ابزار '{tool.name}' توسط کاربر یا سیاست امنیتی رد شد.",
             )
 
-        logger.info("در حال اجرای ابزار '%s' با آرگومان‌های %s", name, args)
-        return await tool.execute(**args)
+        logger.info("Executing tool '%s'", name)
+        try:
+            return await asyncio.wait_for(tool.execute(**args), timeout=30.0)
+        except asyncio.TimeoutError:
+            logger.warning("Tool '%s' exceeded its execution timeout", name)
+            return ToolResult(
+                success=False, output=f"Tool '{name}' exceeded the 30-second timeout."
+            )
+        except (TypeError, ValueError) as exc:
+            logger.warning("Invalid arguments for tool '%s' (%s)", name, type(exc).__name__)
+            return ToolResult(success=False, output=f"Invalid arguments for tool '{name}'.")
+        except Exception as exc:
+            logger.warning("Tool '%s' failed (%s)", name, type(exc).__name__)
+            return ToolResult(
+                success=False,
+                output=f"Tool '{name}' failed safely: {type(exc).__name__}.",
+            )
+
+
+def create_default_registry(
+    permission_manager: PermissionManager,
+    memory: MemoryStore | None = None,
+    clipboard: Any | None = None,
+) -> ToolRegistry:
+    return ToolRegistry(permission_manager, memory, clipboard)
