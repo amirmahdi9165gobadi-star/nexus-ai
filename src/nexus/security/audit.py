@@ -12,14 +12,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from nexus.security.redaction import redact_sensitive_text
+
 logger = logging.getLogger("nexus.security.audit")
 _SECRET_KEY_RE = re.compile(r"(?i)(?:api.?key|token|password|secret|credential|authorization)")
-_SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|authorization)\b"
-    r"\s*[:=]\s*\S+|\bBearer\s+\S+|\bAIza[0-9A-Za-z_-]{20,}\b|"
-    r"\b(?:sk-|gsk_|sk-or-v1-)[A-Za-z0-9_-]{16,}\b"
-)
-_TOKEN_ONLY_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{32,}$")
 MAX_ARGUMENT_TEXT = 12_000
 
 
@@ -42,9 +38,7 @@ def sanitize_arguments(value: Any, *, depth: int = 0) -> Any:
     if isinstance(value, bytes):
         return f"[binary data omitted: {len(value)} bytes]"
     if isinstance(value, str):
-        if _TOKEN_ONLY_RE.fullmatch(value):
-            return "[REDACTED_POSSIBLE_SECRET]"
-        text = _SECRET_VALUE_RE.sub("[REDACTED]", value[:MAX_ARGUMENT_TEXT])
+        text = redact_sensitive_text(value[:MAX_ARGUMENT_TEXT])
         return text + "…[truncated]" if len(value) > MAX_ARGUMENT_TEXT else text
     if value is None or isinstance(value, (bool, int, float)):
         return value

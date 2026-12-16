@@ -131,6 +131,10 @@ class ToolRegistry:
             if isinstance(tool, SandboxedFileTool):
                 tool.allowed_directories = [Path(item).expanduser() for item in directories]
 
+    def unregister(self, name: str) -> bool:
+        """Remove a registered tool so future dispatches cannot invoke it."""
+        return self._tools.pop(name, None) is not None
+
     def get(self, name: str) -> BaseTool | None:
         return self._tools.get(name)
 

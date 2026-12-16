@@ -53,9 +53,9 @@ async def test_active_window_text_timeout_has_visual_fallback(
 
 
 @pytest.mark.asyncio
-async def test_active_window_text_permission_is_allow_by_default(tmp_path: Path) -> None:
+async def test_active_window_text_permission_asks_by_default(tmp_path: Path) -> None:
     permissions = PermissionManager(tmp_path / "permissions.json")
-    assert permissions.get_policy("get_active_window_text") is PermissionPolicy.ALLOW
+    assert permissions.get_policy("get_active_window_text") is PermissionPolicy.ASK
     assert GetActiveWindowTextTool.name in {
         item["name"] for item in ToolRegistry(permissions).get_gemini_declarations()
     }
@@ -92,7 +92,11 @@ async def test_registry_passes_session_for_screen_deduplication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     permissions = PermissionManager(tmp_path / "permissions.json")
-    permissions.set_policy("capture_screen", PermissionPolicy.ALLOW)
+
+    async def approve(_request) -> bool:
+        return True
+
+    permissions.confirmation_callback = approve
     registry = ToolRegistry(permissions)
     monkeypatch.setattr(
         CaptureScreenTool,

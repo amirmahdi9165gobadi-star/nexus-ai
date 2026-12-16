@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nexus-ai"
 version = "1.0.0"
-description = "Production-ready Windows Desktop AI Assistant built with Python 3.12+, PySide6, FastAPI, and Gemini API"
+description = "Windows-focused desktop AI assistant with multiple provider adapters"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

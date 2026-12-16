@@ -38,12 +38,14 @@ from nexus.config import AppSettings
 from nexus.security.audit import AuditLog
 from nexus.memory.store import MemoryFact, MemoryStore
 from nexus.security.permissions import (
-    POWER_ACTION_TOOLS,
+    ALWAYS_CONFIRM_TOOLS,
     PermissionManager,
     PermissionPolicy,
     PermissionRequest,
 )
 from nexus.security.vault import SecretVault
+from nexus.tools.clipboard_history import ClipboardHistory
+from nexus.plugins.loader import PluginLoader
 
 logger = logging.getLogger("nexus.ui.dialogs")
 PROVIDER_LABELS = {
@@ -166,7 +168,7 @@ class PermissionConfirmDialog(QDialog):
             ("Always Deny", PermissionPolicy.DENY),
             ("Allow Once", None),
         ]
-        if request.tool_name not in POWER_ACTION_TOOLS:
+        if request.tool_name not in ALWAYS_CONFIRM_TOOLS:
             actions.append(("Always Allow", PermissionPolicy.ALLOW))
         for label, policy in actions:
             button = QPushButton(label)
@@ -199,6 +201,8 @@ class SettingsDialog(QDialog):
         settings: AppSettings,
         parent: QWidget | None = None,
         audit_log: AuditLog | None = None,
+        clipboard_history: ClipboardHistory | None = None,
+        plugin_loader: PluginLoader | None = None,
     ) -> None:
         super().__init__(parent)
         self.vault, self.permissions, self.memory, self.settings = (
@@ -208,6 +212,8 @@ class SettingsDialog(QDialog):
             settings,
         )
         self.audit_log = audit_log
+        self.clipboard_history = clipboard_history
+        self.plugin_loader = plugin_loader
         self._audit_records: list[dict[str, Any]] = []
         self.setWindowTitle("NEXUS AI Settings")
         self.resize(620, 500)
@@ -320,7 +326,7 @@ class SettingsDialog(QDialog):
         for name in sorted(permissions.policies):
             box = QComboBox()
             for policy in PermissionPolicy:
-                if name in POWER_ACTION_TOOLS and policy == PermissionPolicy.ALLOW:
+                if name in ALWAYS_CONFIRM_TOOLS and policy == PermissionPolicy.ALLOW:
                     continue
                 box.addItem(policy.value.title(), policy)
             box.setCurrentIndex(max(0, box.findData(permissions.get_policy(name))))
@@ -349,13 +355,56 @@ class SettingsDialog(QDialog):
         self.allowed_directories.setPlainText("\n".join(settings.allowed_file_directories))
         self.allowed_directories.setMaximumHeight(140)
         file_note = QLabel(
-            "File tools can only access these roots. Parent traversal and symbolic links are blocked. "
-            "Plugins are loaded from %LOCALAPPDATA%\\NexusAI\\plugins and start with Ask permission."
+            "File tools are restricted to these roots. Plugins run in-process and are not a security sandbox; "
+            "enabled plugin code can access your account and is not constrained by tool permissions. Only enable trusted code."
         )
         file_note.setWordWrap(True)
         file_form.addRow("Allowed file directories", self.allowed_directories)
         file_form.addRow(file_note)
+        plugin_inventory = QVBoxLayout()
+        plugin_inventory.addWidget(
+            QLabel("Plugin inventory — source path, version, and load status")
+        )
+        self.plugin_status_labels: dict[str, QLabel] = {}
+        if self.plugin_loader is not None:
+            inventory = self.plugin_loader.inventory()
+            if not inventory:
+                plugin_inventory.addWidget(QLabel("No .py plugins found."))
+            for item in inventory:
+                name = str(item["name"])
+                plugin_enabled = bool(item["enabled"])
+                checkbox = QCheckBox(f"{name} — {'enabled' if plugin_enabled else 'disabled'}")
+                checkbox.setChecked(plugin_enabled)
+                details = QLabel(
+                    f"Version: {item['version']} · Status: {item['status']}\nSource: {item['source_path']}"
+                )
+                details.setWordWrap(True)
+                self.plugin_status_labels[name] = details
+                checkbox.toggled.connect(
+                    lambda value, plugin_name=name, control=checkbox, status=details: (
+                        self._set_plugin_enabled(plugin_name, value, control, status)
+                    )
+                )
+                plugin_inventory.addWidget(checkbox)
+                plugin_inventory.addWidget(details)
+        file_form.addRow(plugin_inventory)
         tabs.addTab(file_access, "Files & Plugins")
+
+        clipboard_page = QWidget()
+        clipboard_layout = QVBoxLayout(clipboard_page)
+        self.clipboard_history_enabled = QCheckBox("Collect copied text in temporary history")
+        self.clipboard_history_enabled.setChecked(settings.clipboard_history_enabled)
+        self.clipboard_history_status = QLabel()
+        self.clipboard_history_status.setWordWrap(True)
+        self.clipboard_history_enabled.toggled.connect(self._on_clipboard_history_toggled)
+        clipboard_layout.addWidget(self.clipboard_history_enabled)
+        clipboard_layout.addWidget(self.clipboard_history_status)
+        clear_clipboard_history = QPushButton("Clear clipboard history now")
+        clear_clipboard_history.clicked.connect(self._clear_clipboard_history)
+        clipboard_layout.addWidget(clear_clipboard_history)
+        clipboard_layout.addStretch(1)
+        self._update_clipboard_history_status(self.clipboard_history_enabled.isChecked())
+        tabs.addTab(clipboard_page, "Clipboard Privacy")
 
         audit_page = QWidget()
         audit_layout = QVBoxLayout(audit_page)
@@ -479,6 +528,63 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _set_plugin_enabled(
+        self, plugin_name: str, enabled: bool, checkbox: QCheckBox, status: QLabel
+    ) -> None:
+        if self.plugin_loader is None:
+            return
+        try:
+            self.plugin_loader.set_enabled(plugin_name, enabled)
+        except (OSError, ValueError) as exc:
+            checkbox.blockSignals(True)
+            checkbox.setChecked(not enabled)
+            checkbox.setText(f"{plugin_name} — {'enabled' if not enabled else 'disabled'}")
+            checkbox.blockSignals(False)
+            QMessageBox.warning(self, "Plugin setting not saved", str(exc))
+            return
+        checkbox.setText(f"{plugin_name} — {'enabled' if enabled else 'disabled'}")
+        state = (
+            "enabled; restart NEXUS AI to load"
+            if enabled
+            else ("disabled; tool calls are blocked now, restart to fully unload plugin code")
+        )
+        status.setText(
+            f"Plugin {state}. In-process code cannot be forcibly sandboxed or stopped safely."
+        )
+
+    def _on_clipboard_history_toggled(self, enabled: bool) -> None:
+        self._update_clipboard_history_status(enabled)
+        try:
+            self.settings.clipboard_history_enabled = enabled
+        except OSError:
+            self.clipboard_history_enabled.blockSignals(True)
+            self.clipboard_history_enabled.setChecked(not enabled)
+            self.clipboard_history_enabled.blockSignals(False)
+            self._update_clipboard_history_status(not enabled)
+            QMessageBox.warning(
+                self, "Setting not saved", "Clipboard preference could not be saved."
+            )
+            return
+        if self.clipboard_history is not None:
+            self.clipboard_history.set_enabled(enabled)
+
+    def _update_clipboard_history_status(self, enabled: bool) -> None:
+        state = "ON" if enabled else "OFF"
+        detail = (
+            "Copied plain text may be kept temporarily in memory; it is filtered for common secret patterns."
+            if enabled
+            else "Clipboard monitoring is disabled. No copied text is collected."
+        )
+        self.clipboard_history_status.setText(f"Clipboard history: {state}. {detail}")
+
+    def _clear_clipboard_history(self) -> None:
+        if self.clipboard_history is not None:
+            self.clipboard_history.clear()
+        self.clipboard_history_status.setText(
+            "Clipboard history cleared from memory. Collection remains "
+            + ("enabled." if self.clipboard_history_enabled.isChecked() else "disabled.")
+        )
 
     def _edit_key(self) -> None:
         dialog = ApiKeyDialog(self.vault, self)
@@ -643,6 +749,9 @@ class SettingsDialog(QDialog):
                 )
             self.memory.replace_facts(facts)
             self.settings.model_name = model
+            self.settings.clipboard_history_enabled = self.clipboard_history_enabled.isChecked()
+            if self.clipboard_history is not None:
+                self.clipboard_history.set_enabled(self.settings.clipboard_history_enabled)
             self.settings.auto_speak = self.auto_speak.currentIndex() == 1
             self.settings.whisper_model_size = self.whisper.currentText()
             self.settings.voice_record_seconds = float(self.record_time.value())

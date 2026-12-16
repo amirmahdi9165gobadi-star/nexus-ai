@@ -72,7 +72,7 @@ def main() -> int:
             logger.warning("Local API disabled because secure token storage is unavailable")
         permissions = PermissionManager(config.permissions_file)
         audit_log = AuditLog(config.data_dir / "audit.db")
-        clipboard_history = ClipboardHistory()
+        clipboard_history = ClipboardHistory(enabled=settings.clipboard_history_enabled)
         clipboard_bridge = ClipboardBridge(qt_app, clipboard_history)
         registry = ToolRegistry(
             permissions,
@@ -82,7 +82,8 @@ def main() -> int:
             clipboard_history=clipboard_history,
             audit_log=audit_log,
         )
-        PluginLoader().load_into(registry)
+        plugin_loader = PluginLoader()
+        plugin_loader.load_into(registry)
         configured_providers, fallback_order, fast_provider = build_enabled_providers(
             settings, vault
         )
@@ -115,6 +116,8 @@ def main() -> int:
             permissions,
             settings,
             audit_log,
+            clipboard_history,
+            plugin_loader,
         )
         bridge = PermissionBridge(window, permissions)
         permissions.confirmation_callback = bridge.ask_user

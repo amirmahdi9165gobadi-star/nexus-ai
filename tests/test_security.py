@@ -2,11 +2,14 @@ from __future__ import annotations
 from pathlib import Path
 import pytest
 from nexus.security.permissions import (
+    ALWAYS_CONFIRM_TOOLS,
     PermissionManager,
     PermissionPolicy,
     PermissionRequest,
 )
 from nexus.security.vault import SecretVault
+from nexus.memory.store import MemoryStore
+from nexus.tools.registry import ToolRegistry
 
 
 def test_gemini_key_validation() -> None:
@@ -60,7 +63,8 @@ def test_vault_keyring_and_environment_fallback(
 def test_malformed_permission_file_discards_partial_overrides(tmp_path: Path) -> None:
     path = tmp_path / "permissions.json"
     path.write_text(
-        '{"interact_with_window":"allow","open_url":"not-a-policy"}',
+        '{"interact_with_window":"allow","get_active_window_text":"allow",'
+        '"open_url":"not-a-policy"}',
         encoding="utf-8",
     )
     manager = PermissionManager(path)
@@ -70,11 +74,25 @@ def test_malformed_permission_file_discards_partial_overrides(tmp_path: Path) ->
 
 def test_failed_permission_write_keeps_previous_policy(tmp_path: Path, monkeypatch) -> None:
     manager = PermissionManager(tmp_path / "permissions.json")
-    previous = manager.get_policy("capture_screen")
+    previous = manager.get_policy("set_volume")
     monkeypatch.setattr(manager, "_save", lambda: (_ for _ in ()).throw(OSError("disk error")))
     with pytest.raises(OSError):
-        manager.set_policy("capture_screen", PermissionPolicy.ALLOW)
-    assert manager.get_policy("capture_screen") is previous
+        manager.set_policy("set_volume", PermissionPolicy.ALLOW)
+    assert manager.get_policy("set_volume") is previous
+
+
+def test_every_builtin_tool_has_an_explicit_permission_policy(tmp_path: Path) -> None:
+    permissions = PermissionManager(tmp_path / "permissions.json")
+    memory = MemoryStore(tmp_path / "memory.sqlite3")
+    registry = ToolRegistry(permissions, memory=memory)
+    registered = {tool.name for tool in registry.list_tools()}
+    assert registered == set(permissions.DEFAULT_POLICIES)
+    assert ALWAYS_CONFIRM_TOOLS <= registered
+    for name in ALWAYS_CONFIRM_TOOLS:
+        assert permissions.get_policy(name) is PermissionPolicy.ASK
+        with pytest.raises(ValueError, match="explicit confirmation"):
+            permissions.set_policy(name, PermissionPolicy.ALLOW)
+    memory.close()
 
 
 @pytest.mark.asyncio
@@ -84,6 +102,9 @@ async def test_permission_policies(tmp_path: Path) -> None:
     assert manager.get_policy("remember_fact") is PermissionPolicy.ASK
     assert manager.get_policy("forget_fact") is PermissionPolicy.ASK
     assert await manager.authorize("list_windows", "List visible windows") is True
+    assert manager.get_policy("get_active_window_text") is PermissionPolicy.ASK
+    assert manager.get_policy("recall_facts") is PermissionPolicy.ASK
+    assert await manager.authorize("shutdown", "Shut down") is False
     manager.set_policy("launch_app", PermissionPolicy.DENY)
     assert await manager.authorize("launch_app", "Launch app") is False
 

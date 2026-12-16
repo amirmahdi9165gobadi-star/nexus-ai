@@ -7,6 +7,16 @@ import pytest
 from nexus.config import AppSettings, AppConfig
 
 
+def test_clipboard_history_setting_is_opt_in_and_persists(tmp_path: Path) -> None:
+    path = tmp_path / "settings.json"
+    settings = AppSettings(path)
+    assert settings.clipboard_history_enabled is False
+    settings.clipboard_history_enabled = True
+    assert AppSettings(path).clipboard_history_enabled is True
+    settings.clipboard_history_enabled = False
+    assert AppSettings(path).clipboard_history_enabled is False
+
+
 def test_app_settings_persist_without_credentials(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     settings = AppSettings(path)

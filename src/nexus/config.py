@@ -245,6 +245,15 @@ class AppSettings:
         self.set("voice_trailing_silence_seconds", float(value))
 
     @property
+    def clipboard_history_enabled(self) -> bool:
+        """Whether clipboard capture is explicitly opted in; default is off."""
+        return self._data.get("clipboard_history_enabled") is True
+
+    @clipboard_history_enabled.setter
+    def clipboard_history_enabled(self, value: bool) -> None:
+        self.set("clipboard_history_enabled", bool(value))
+
+    @property
     def allowed_file_directories(self) -> list[str]:
         raw = self._data.get("allowed_file_directories")
         if isinstance(raw, list):
