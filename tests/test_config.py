@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from nexus.config import AppSettings, AppConfig
 
 
@@ -50,6 +52,28 @@ def test_provider_routing_settings_persist_without_keys(tmp_path: Path) -> None:
     assert loaded.fast_mode_enabled and loaded.fast_provider == "ollama"
     assert loaded.provider_timeout_seconds == 17.0
     assert loaded.get_provider_config("openai_compat")["model"] == "test-model"
+
+
+def test_voice_and_file_scope_settings_are_bounded_and_persist(tmp_path: Path) -> None:
+    settings_file = tmp_path / "settings.json"
+    settings = AppSettings(settings_file)
+    assert settings.voice_record_seconds == 25.0
+    assert settings.voice_trailing_silence_seconds == 1.2
+    assert settings.allowed_file_directories == [
+        str(Path.home() / "Downloads"),
+        str(Path.home() / "Desktop"),
+    ]
+    settings.voice_record_seconds = 18.0
+    settings.voice_trailing_silence_seconds = 0.8
+    settings.allowed_file_directories = [str(tmp_path / "safe")]
+    loaded = AppSettings(settings_file)
+    assert loaded.voice_record_seconds == 18.0
+    assert loaded.voice_trailing_silence_seconds == 0.8
+    assert loaded.allowed_file_directories == [str(tmp_path / "safe")]
+    with pytest.raises(ValueError):
+        settings.voice_record_seconds = 26.0
+    with pytest.raises(ValueError):
+        settings.voice_trailing_silence_seconds = 0.1
 
 
 def test_failed_settings_write_rolls_back_in_memory_value(monkeypatch, tmp_path: Path) -> None:

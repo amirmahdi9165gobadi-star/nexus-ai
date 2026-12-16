@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QThread, Qt, Signal
@@ -13,6 +14,8 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -23,6 +26,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -30,8 +35,14 @@ from PySide6.QtWidgets import (
 from nexus.ai.base import ProviderError
 from nexus.ai.provider_factory import create_provider
 from nexus.config import AppSettings
+from nexus.security.audit import AuditLog
 from nexus.memory.store import MemoryFact, MemoryStore
-from nexus.security.permissions import PermissionManager, PermissionPolicy, PermissionRequest
+from nexus.security.permissions import (
+    POWER_ACTION_TOOLS,
+    PermissionManager,
+    PermissionPolicy,
+    PermissionRequest,
+)
 from nexus.security.vault import SecretVault
 
 logger = logging.getLogger("nexus.ui.dialogs")
@@ -150,12 +161,14 @@ class PermissionConfirmDialog(QDialog):
             args.setPlainText(json.dumps(request.arguments, indent=2, ensure_ascii=False))
             layout.addWidget(args)
         row = QHBoxLayout()
-        for label, policy in (
+        actions = [
             ("Deny Once", PermissionPolicy.ASK),
             ("Always Deny", PermissionPolicy.DENY),
             ("Allow Once", None),
-            ("Always Allow", PermissionPolicy.ALLOW),
-        ):
+        ]
+        if request.tool_name not in POWER_ACTION_TOOLS:
+            actions.append(("Always Allow", PermissionPolicy.ALLOW))
+        for label, policy in actions:
             button = QPushButton(label)
             if label.startswith("Allow"):
                 button.setStyleSheet("background:#16a37a;color:white;font-weight:700")
@@ -185,6 +198,7 @@ class SettingsDialog(QDialog):
         memory: MemoryStore,
         settings: AppSettings,
         parent: QWidget | None = None,
+        audit_log: AuditLog | None = None,
     ) -> None:
         super().__init__(parent)
         self.vault, self.permissions, self.memory, self.settings = (
@@ -193,6 +207,8 @@ class SettingsDialog(QDialog):
             memory,
             settings,
         )
+        self.audit_log = audit_log
+        self._audit_records: list[dict[str, Any]] = []
         self.setWindowTitle("NEXUS AI Settings")
         self.resize(620, 500)
         root = QVBoxLayout(self)
@@ -304,6 +320,8 @@ class SettingsDialog(QDialog):
         for name in sorted(permissions.policies):
             box = QComboBox()
             for policy in PermissionPolicy:
+                if name in POWER_ACTION_TOOLS and policy == PermissionPolicy.ALLOW:
+                    continue
                 box.addItem(policy.value.title(), policy)
             box.setCurrentIndex(max(0, box.findData(permissions.get_policy(name))))
             self.policy_boxes[name] = box
@@ -322,6 +340,54 @@ class SettingsDialog(QDialog):
         mlayout.addWidget(clear)
         tabs.addTab(mem, "Memory")
 
+        file_access = QWidget()
+        file_form = QFormLayout(file_access)
+        self.allowed_directories = QTextEdit()
+        self.allowed_directories.setPlaceholderText(
+            "One allowed directory per line (initial defaults: Downloads and Desktop)"
+        )
+        self.allowed_directories.setPlainText("\n".join(settings.allowed_file_directories))
+        self.allowed_directories.setMaximumHeight(140)
+        file_note = QLabel(
+            "File tools can only access these roots. Parent traversal and symbolic links are blocked. "
+            "Plugins are loaded from %LOCALAPPDATA%\\NexusAI\\plugins and start with Ask permission."
+        )
+        file_note.setWordWrap(True)
+        file_form.addRow("Allowed file directories", self.allowed_directories)
+        file_form.addRow(file_note)
+        tabs.addTab(file_access, "Files & Plugins")
+
+        audit_page = QWidget()
+        audit_layout = QVBoxLayout(audit_page)
+        audit_filters = QHBoxLayout()
+        self.audit_search = QLineEdit()
+        self.audit_search.setPlaceholderText("Search tool, session, arguments, decision…")
+        self.audit_decision = QComboBox()
+        self.audit_decision.addItem("All decisions", "all")
+        self.audit_decision.addItem("Allowed", "allowed")
+        self.audit_decision.addItem("Denied", "denied")
+        self.audit_refresh = QPushButton("Refresh")
+        self.audit_refresh.clicked.connect(self._refresh_audit)
+        self.audit_export = QPushButton("Export CSV…")
+        self.audit_export.clicked.connect(self._export_audit)
+        audit_filters.addWidget(self.audit_search, 1)
+        audit_filters.addWidget(self.audit_decision)
+        audit_filters.addWidget(self.audit_refresh)
+        audit_filters.addWidget(self.audit_export)
+        audit_layout.addLayout(audit_filters)
+        self.audit_table = QTableWidget(0, 7)
+        self.audit_table.setHorizontalHeaderLabels(
+            ["Timestamp (UTC)", "Session", "Tool", "Arguments", "Decision", "Result", "ms"]
+        )
+        self.audit_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.audit_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.audit_table.setWordWrap(False)
+        audit_layout.addWidget(self.audit_table)
+        self.audit_search.returnPressed.connect(self._refresh_audit)
+        self.audit_decision.currentIndexChanged.connect(self._refresh_audit)
+        tabs.addTab(audit_page, "Audit Log")
+        self._refresh_audit()
+
         voice = QWidget()
         vform = QFormLayout(voice)
         self.auto_speak = QComboBox()
@@ -331,8 +397,13 @@ class SettingsDialog(QDialog):
         self.whisper.addItems(["tiny", "base", "small", "medium", "large-v3"])
         self.whisper.setCurrentText(settings.whisper_model_size)
         self.record_time = QSpinBox()
-        self.record_time.setRange(2, 30)
+        self.record_time.setRange(2, 25)
         self.record_time.setValue(round(settings.voice_record_seconds))
+        self.trailing_silence = QDoubleSpinBox()
+        self.trailing_silence.setRange(0.3, 5.0)
+        self.trailing_silence.setSingleStep(0.1)
+        self.trailing_silence.setSuffix(" s")
+        self.trailing_silence.setValue(settings.voice_trailing_silence_seconds)
         self.voice_language = QComboBox()
         for label, language in (
             ("Auto detect", "auto"),
@@ -376,7 +447,8 @@ class SettingsDialog(QDialog):
             vform.addRow(label, voice)
         vform.addRow("Auto-speak replies", self.auto_speak)
         vform.addRow("Whisper model", self.whisper)
-        vform.addRow("Recording duration (seconds)", self.record_time)
+        vform.addRow("Maximum recording time (seconds)", self.record_time)
+        vform.addRow("Stop after trailing silence", self.trailing_silence)
         vform.addRow("Speech recognition language", self.voice_language)
         vform.addRow("Microphone input", self.microphone)
         tabs.addTab(voice, "Voice")
@@ -489,6 +561,48 @@ class SettingsDialog(QDialog):
             if worker.isRunning():
                 worker.wait()
 
+    def _refresh_audit(self, *_: object) -> None:
+        if self.audit_log is None:
+            records: list[dict[str, Any]] = []
+            self.audit_export.setEnabled(False)
+        else:
+            self.audit_export.setEnabled(True)
+            records = self.audit_log.search(
+                self.audit_search.text(),
+                decision=str(self.audit_decision.currentData()),
+                limit=1000,
+            )
+        self._audit_records = records
+        self.audit_table.setRowCount(len(records))
+        for row_index, record in enumerate(records):
+            values = (
+                record.get("timestamp", ""),
+                record.get("session_id", ""),
+                record.get("tool_name", ""),
+                json.dumps(record.get("sanitized_arguments", {}), ensure_ascii=False),
+                record.get("decision", ""),
+                record.get("outcome", ""),
+                str(record.get("duration_ms", 0)),
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(str(value))
+                self.audit_table.setItem(row_index, column, item)
+        self.audit_table.resizeColumnsToContents()
+
+    def _export_audit(self) -> None:
+        if self.audit_log is None:
+            return
+        path, _selected_filter = QFileDialog.getSaveFileName(
+            self, "Export audit log", "nexus-audit.csv", "CSV files (*.csv)"
+        )
+        if not path:
+            return
+        try:
+            self.audit_log.export_csv(Path(path), self._audit_records)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", f"Could not export the audit log: {exc}")
+
     def _load_facts(self) -> None:
         self.facts.setPlainText(
             "\n".join(f"{f.key} | {f.value} | {f.category}" for f in self.memory.get_fact_records())
@@ -532,9 +646,16 @@ class SettingsDialog(QDialog):
             self.settings.auto_speak = self.auto_speak.currentIndex() == 1
             self.settings.whisper_model_size = self.whisper.currentText()
             self.settings.voice_record_seconds = float(self.record_time.value())
+            self.settings.voice_trailing_silence_seconds = float(self.trailing_silence.value())
             self.settings.voice_language = str(self.voice_language.currentData())
             self.settings.microphone_device = self.microphone.currentData()
             self.settings.tts_voices = voices
+            directories = [
+                line.strip()
+                for line in self.allowed_directories.toPlainText().splitlines()
+                if line.strip()
+            ]
+            self.settings.allowed_file_directories = directories
             self.settings.primary_provider = str(self.primary_provider.currentData())
             self.settings.fallback_order = [
                 item.strip() for item in self.fallback_provider.text().split(",") if item.strip()

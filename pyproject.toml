@@ -19,6 +19,7 @@ dependencies = [
     "keyring>=25.0.0",
     "pygetwindow>=0.0.9",
     "pywinauto>=0.6.8; platform_system == 'Windows'",
+    "pycaw>=20230407; platform_system == 'Windows'",
     "mss>=9.0.1",
     "Pillow>=10.4.0",
     "faster-whisper>=1.0.3",
