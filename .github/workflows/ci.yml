@@ -17,22 +17,20 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Upgrade pip
-        run: python -m pip install --upgrade pip
       - name: Install package and development dependencies
-        run: python -m pip install ".[dev]"
+        run: .\scripts\install-dev.ps1
       - name: Syntax check
-        run: python -m compileall -q src tests
+        run: .\.venv\Scripts\python.exe -m compileall -q src tests
       - name: Lint
-        run: ruff check src tests
+        run: .\.venv\Scripts\python.exe -m ruff check src tests
       - name: Formatting check
-        run: ruff format --check src tests
+        run: .\.venv\Scripts\python.exe -m ruff format --check src tests
       - name: Type check
-        run: mypy
+        run: .\.venv\Scripts\python.exe -m mypy
       - name: Test
-        run: pytest -v
+        run: .\.venv\Scripts\python.exe -m pytest -v
       - name: Build Windows executable
-        run: pyinstaller --clean --noconfirm nexus.spec
+        run: .\scripts\build-windows.ps1
       - name: Upload NexusAI.exe
         uses: actions/upload-artifact@v4
         with:
