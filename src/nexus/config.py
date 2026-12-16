@@ -49,7 +49,7 @@ class AppConfig(BaseModel):
     whisper_model_size: str = "base"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
-    voice_record_seconds: float = 5.0
+    voice_record_seconds: float = 25.0
     auto_speak_replies: bool = False
     tts_voices: dict[str, str] = Field(
         default_factory=lambda: {
@@ -218,15 +218,59 @@ class AppSettings:
 
     @property
     def voice_record_seconds(self) -> float:
-        value = self._data.get("voice_record_seconds", 5.0)
+        value = self._data.get("voice_record_seconds", 25.0)
         try:
-            return float(value)  # type: ignore[arg-type]
+            return min(max(float(value), 2.0), 25.0)  # type: ignore[arg-type]
         except (TypeError, ValueError):
-            return 5.0
+            return 25.0
 
     @voice_record_seconds.setter
     def voice_record_seconds(self, value: float) -> None:
+        if not 2 <= value <= 25:
+            raise ValueError("Maximum recording duration must be between 2 and 25 seconds")
         self.set("voice_record_seconds", float(value))
+
+    @property
+    def voice_trailing_silence_seconds(self) -> float:
+        value = self._data.get("voice_trailing_silence_seconds", 1.2)
+        try:
+            return min(max(float(value), 0.3), 5.0)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 1.2
+
+    @voice_trailing_silence_seconds.setter
+    def voice_trailing_silence_seconds(self, value: float) -> None:
+        if not 0.3 <= value <= 5.0:
+            raise ValueError("Trailing silence must be between 0.3 and 5 seconds")
+        self.set("voice_trailing_silence_seconds", float(value))
+
+    @property
+    def clipboard_history_enabled(self) -> bool:
+        """Whether clipboard capture is explicitly opted in; default is off."""
+        return self._data.get("clipboard_history_enabled") is True
+
+    @clipboard_history_enabled.setter
+    def clipboard_history_enabled(self, value: bool) -> None:
+        self.set("clipboard_history_enabled", bool(value))
+
+    @property
+    def allowed_file_directories(self) -> list[str]:
+        raw = self._data.get("allowed_file_directories")
+        if isinstance(raw, list):
+            values = [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+            if values:
+                return list(dict.fromkeys(values))
+        home = Path.home()
+        return [str(home / "Downloads"), str(home / "Desktop")]
+
+    @allowed_file_directories.setter
+    def allowed_file_directories(self, value: list[str]) -> None:
+        paths = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+        if not paths or len(paths) > 20:
+            raise ValueError("Configure between 1 and 20 allowed file directories")
+        if any(len(path) > 1024 for path in paths):
+            raise ValueError("Allowed directory path is too long")
+        self.set("allowed_file_directories", list(dict.fromkeys(paths)))
 
     def get_provider_config(self, provider: str) -> dict[str, object]:
         provider_id = provider.strip().casefold()

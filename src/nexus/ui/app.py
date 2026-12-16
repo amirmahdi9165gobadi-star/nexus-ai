@@ -34,11 +34,14 @@ from nexus.config import AppSettings
 from nexus.integrations.stt import SpeechToTextEngine
 from nexus.integrations.tts import TextToSpeechEngine
 from nexus.memory.store import MemoryStore
+from nexus.plugins.loader import PluginLoader
+from nexus.security.audit import AuditLog
 from nexus.security.permissions import (
     PermissionManager,
     PermissionPolicy,
     PermissionRequest,
 )
+from nexus.tools.clipboard_history import ClipboardHistory
 from nexus.security.vault import SecretVault
 from nexus.tools.desktop import OpenUrlTool
 from nexus.ui.dialogs import ApiKeyDialog, PermissionConfirmDialog, SettingsDialog
@@ -110,9 +113,26 @@ class ClipboardBridge(QObject):
 
     request = Signal(str, object)
 
-    def __init__(self, parent: QObject) -> None:
+    def __init__(self, parent: QObject, history: ClipboardHistory | None = None) -> None:
         super().__init__(parent)
+        self.history = history
         self.request.connect(self._dispatch)
+        from PySide6.QtWidgets import QApplication
+
+        if self.history is not None and QApplication.instance() is not None:
+            QApplication.clipboard().dataChanged.connect(self._clipboard_changed)
+
+    def _clipboard_changed(self) -> None:
+        if self.history is None or not self.history.enabled:
+            return
+        try:
+            from PySide6.QtWidgets import QApplication
+
+            clipboard = QApplication.clipboard()
+            if clipboard.mimeData().hasText():
+                self.history.add_text(clipboard.text())
+        except Exception as exc:
+            logger.debug("Clipboard history capture skipped (%s)", type(exc).__name__)
 
     @staticmethod
     def _resolve(future: asyncio.Future[Any], result: Any, error: str | None) -> None:
@@ -204,6 +224,9 @@ class NexusMainWindow(QMainWindow):
         memory: MemoryStore,
         permissions: PermissionManager,
         settings: AppSettings,
+        audit_log: AuditLog | None = None,
+        clipboard_history: ClipboardHistory | None = None,
+        plugin_loader: PluginLoader | None = None,
     ) -> None:
         super().__init__()
         self.orchestrator, self.stt, self.tts, self.vault = (
@@ -212,12 +235,16 @@ class NexusMainWindow(QMainWindow):
             tts,
             vault,
         )
-        self.runtime, self.memory, self.permissions, self.settings = (
+        self.runtime, self.memory, self.permissions, self.settings, self.audit_log = (
             runtime,
             memory,
             permissions,
             settings,
+            audit_log,
         )
+        self.clipboard_history = clipboard_history
+        self.plugin_loader = plugin_loader
+        self._voice_capture_active = False
         self._workers: set[AsyncWorker] = set()
         self._active_chat_worker: AsyncWorker | None = None
         self.quick_access_hotkeys_changed: Callable[[], None] | None = None
@@ -436,6 +463,7 @@ class NexusMainWindow(QMainWindow):
         self._run_ai_prompt(prompt, speak_reply=self.settings.auto_speak)
 
     def _on_voice_clicked(self) -> None:
+        self._voice_capture_active = True
         self._set_busy(True, "Listening…")
         worker = AsyncWorker(
             self.runtime,
@@ -444,6 +472,7 @@ class NexusMainWindow(QMainWindow):
             language=None
             if self.settings.voice_language == "auto"
             else self.settings.voice_language,
+            trailing_silence_seconds=self.settings.voice_trailing_silence_seconds,
         )
         worker.finished_with_result.connect(
             self._on_voice_transcribed, Qt.ConnectionType.QueuedConnection
@@ -452,6 +481,7 @@ class NexusMainWindow(QMainWindow):
         self._track(worker)
 
     def _on_voice_transcribed(self, result: tuple[str, str]) -> None:
+        self._voice_capture_active = False
         text, language = result
         if not text:
             self._set_busy(False, "No speech detected")
@@ -501,6 +531,11 @@ class NexusMainWindow(QMainWindow):
         self.chat_view.ensureCursorVisible()
 
     def _cancel_current(self) -> None:
+        if self._voice_capture_active:
+            self.stt.stop_recording()
+            self._set_busy(True, "Stopping microphone…")
+            self.cancel_btn.setEnabled(False)
+            return
         for worker in tuple(self._workers):
             worker.cancel()
         self._set_busy(True, "Cancelling…")
@@ -590,6 +625,7 @@ class NexusMainWindow(QMainWindow):
             self._cleanup_audio_file()
 
     def _on_worker_error(self, error: str) -> None:
+        self._voice_capture_active = False
         self._stream_finished = True
         if self._stream_card_open:
             self.chat_view.insertHtml("</div></div>")
@@ -610,7 +646,16 @@ class NexusMainWindow(QMainWindow):
             self._on_worker_error("Provider reconfiguration is unavailable.")
 
     def _open_settings(self) -> None:
-        dialog = SettingsDialog(self.vault, self.permissions, self.memory, self.settings, self)
+        dialog = SettingsDialog(
+            self.vault,
+            self.permissions,
+            self.memory,
+            self.settings,
+            self,
+            audit_log=self.audit_log,
+            clipboard_history=self.clipboard_history,
+            plugin_loader=self.plugin_loader,
+        )
         dialog.key_saved.connect(self._reload_api_key)
         if self.quick_access_hotkeys_changed is not None:
             dialog.hotkeys_changed.connect(self.quick_access_hotkeys_changed)
@@ -623,6 +668,7 @@ class NexusMainWindow(QMainWindow):
             self.stt.configure(
                 model_size=self.settings.whisper_model_size,
                 input_device=self.settings.microphone_device,
+                trailing_silence_seconds=self.settings.voice_trailing_silence_seconds,
             )
             self._refresh_sessions()
 

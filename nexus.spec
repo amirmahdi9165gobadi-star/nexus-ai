@@ -40,6 +40,8 @@ for pkg in (
     "jsonschema",
     "bleach",
     "pywinauto",
+    "pycaw",
+    "comtypes",
 ):
     try:
         p_datas, p_bins, p_hidden = collect_all(pkg)

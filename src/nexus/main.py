@@ -18,9 +18,12 @@ from nexus.config import AppSettings, config, logger
 from nexus.integrations.stt import SpeechToTextEngine
 from nexus.integrations.tts import TextToSpeechEngine
 from nexus.memory.store import MemoryStore
+from nexus.security.audit import AuditLog
 from nexus.security.permissions import PermissionManager
 from nexus.security.vault import SecretVault, SecretVaultError
+from nexus.tools.clipboard_history import ClipboardHistory
 from nexus.tools.registry import ToolRegistry
+from nexus.plugins.loader import PluginLoader
 from nexus.ui.app import AsyncWorker, ClipboardBridge, NexusMainWindow, PermissionBridge
 from nexus.ui.command_palette import CommandPalette
 from nexus.ui.dialogs import ApiKeyDialog
@@ -50,6 +53,7 @@ def main() -> int:
             return 1
 
     memory: MemoryStore | None = None
+    audit_log: AuditLog | None = None
     provider: ProviderRouter | None = None
     runtime: AsyncRuntime | None = None
     window: NexusMainWindow | None = None
@@ -67,8 +71,19 @@ def main() -> int:
             local_api_token = None
             logger.warning("Local API disabled because secure token storage is unavailable")
         permissions = PermissionManager(config.permissions_file)
-        clipboard_bridge = ClipboardBridge(qt_app)
-        registry = ToolRegistry(permissions, memory, clipboard_bridge)
+        audit_log = AuditLog(config.data_dir / "audit.db")
+        clipboard_history = ClipboardHistory(enabled=settings.clipboard_history_enabled)
+        clipboard_bridge = ClipboardBridge(qt_app, clipboard_history)
+        registry = ToolRegistry(
+            permissions,
+            memory,
+            clipboard_bridge,
+            allowed_file_directories=settings.allowed_file_directories,
+            clipboard_history=clipboard_history,
+            audit_log=audit_log,
+        )
+        plugin_loader = PluginLoader()
+        plugin_loader.load_into(registry)
         configured_providers, fallback_order, fast_provider = build_enabled_providers(
             settings, vault
         )
@@ -85,13 +100,24 @@ def main() -> int:
             device=config.whisper_device,
             compute_type=config.whisper_compute_type,
             input_device=settings.microphone_device,
+            trailing_silence_seconds=settings.voice_trailing_silence_seconds,
         )
         tts = TextToSpeechEngine(voices=settings.tts_voices)
         runtime = AsyncRuntime()
         runtime.start()
 
         window = NexusMainWindow(
-            orchestrator, stt, tts, vault, runtime, memory, permissions, settings
+            orchestrator,
+            stt,
+            tts,
+            vault,
+            runtime,
+            memory,
+            permissions,
+            settings,
+            audit_log,
+            clipboard_history,
+            plugin_loader,
         )
         bridge = PermissionBridge(window, permissions)
         permissions.confirmation_callback = bridge.ask_user
@@ -156,6 +182,7 @@ def main() -> int:
             )
 
         def reconfigure_providers() -> None:
+            registry.update_allowed_file_directories(settings.allowed_file_directories)
             worker = AsyncWorker(runtime, reload_provider_router)
             worker.failed_with_error.connect(window._on_worker_error)
             worker.finished_with_result.connect(
@@ -233,6 +260,11 @@ def main() -> int:
                 memory.close()
             except Exception as exc:
                 logger.error("Memory store cleanup failed (%s)", type(exc).__name__)
+        if audit_log is not None:
+            try:
+                audit_log.close()
+            except Exception as exc:
+                logger.error("Audit log cleanup failed (%s)", type(exc).__name__)
     return exit_code
 
 

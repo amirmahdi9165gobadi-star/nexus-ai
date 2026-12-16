@@ -10,6 +10,25 @@ from typing import Awaitable, Callable
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger("nexus.security.permissions")
+POWER_ACTION_TOOLS = {"lock_screen", "sleep", "restart", "shutdown"}
+ALWAYS_CONFIRM_TOOLS = POWER_ACTION_TOOLS | {
+    "capture_screen",
+    "get_active_window_text",
+    "interact_with_window",
+    "launch_app",
+    "close_window",
+    "get_clipboard",
+    "set_clipboard",
+    "get_clipboard_history",
+    "open_url",
+    "remember_fact",
+    "forget_fact",
+    "recall_facts",
+    "list_files",
+    "search_files",
+    "organize_folder_by_extension",
+    "create_zip",
+}
 
 
 class PermissionPolicy(str, Enum):
@@ -30,7 +49,7 @@ ConfirmationCallback = Callable[[PermissionRequest], Awaitable[bool]]
 class PermissionManager:
     DEFAULT_POLICIES: dict[str, PermissionPolicy] = {
         "capture_screen": PermissionPolicy.ASK,
-        "get_active_window_text": PermissionPolicy.ALLOW,
+        "get_active_window_text": PermissionPolicy.ASK,
         "interact_with_window": PermissionPolicy.ASK,
         "launch_app": PermissionPolicy.ASK,
         "close_window": PermissionPolicy.ASK,
@@ -42,7 +61,22 @@ class PermissionManager:
         "open_url": PermissionPolicy.ASK,
         "remember_fact": PermissionPolicy.ASK,
         "forget_fact": PermissionPolicy.ASK,
-        "recall_facts": PermissionPolicy.ALLOW,
+        "recall_facts": PermissionPolicy.ASK,
+        "list_files": PermissionPolicy.ASK,
+        "search_files": PermissionPolicy.ASK,
+        "organize_folder_by_extension": PermissionPolicy.ASK,
+        "create_zip": PermissionPolicy.ASK,
+        "get_volume": PermissionPolicy.ASK,
+        "set_volume": PermissionPolicy.ASK,
+        "toggle_mute": PermissionPolicy.ASK,
+        "play_pause": PermissionPolicy.ASK,
+        "next_track": PermissionPolicy.ASK,
+        "prev_track": PermissionPolicy.ASK,
+        "lock_screen": PermissionPolicy.ASK,
+        "sleep": PermissionPolicy.ASK,
+        "restart": PermissionPolicy.ASK,
+        "shutdown": PermissionPolicy.ASK,
+        "get_clipboard_history": PermissionPolicy.ASK,
     }
 
     def __init__(
@@ -71,7 +105,12 @@ class PermissionManager:
             for tool, policy_str in raw.items():
                 if not isinstance(tool, str):
                     raise ValueError("Permission tool names must be text")
-                loaded[tool] = PermissionPolicy(policy_str)
+                policy = PermissionPolicy(policy_str)
+                loaded[tool] = (
+                    PermissionPolicy.ASK
+                    if tool in ALWAYS_CONFIRM_TOOLS and policy == PermissionPolicy.ALLOW
+                    else policy
+                )
             self._policies = loaded
         except Exception as exc:
             self._policies = dict(self.DEFAULT_POLICIES)
@@ -108,6 +147,8 @@ class PermissionManager:
 
     def set_policy(self, tool_name: str, policy: PermissionPolicy) -> None:
         normalized = PermissionPolicy(policy)
+        if tool_name in ALWAYS_CONFIRM_TOOLS and normalized == PermissionPolicy.ALLOW:
+            raise ValueError("This tool must require explicit confirmation each time")
         with self._lock:
             previous = self._policies.get(tool_name)
             self._policies[tool_name] = normalized
@@ -128,6 +169,8 @@ class PermissionManager:
         arguments: dict | None = None,
     ) -> bool:
         policy = self.get_policy(tool_name)
+        if tool_name in ALWAYS_CONFIRM_TOOLS and policy != PermissionPolicy.DENY:
+            policy = PermissionPolicy.ASK
 
         if policy == PermissionPolicy.ALLOW:
             return True

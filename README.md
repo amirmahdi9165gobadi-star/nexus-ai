@@ -1,54 +1,63 @@
 # NEXUS AI
 
-NEXUS AI is a local-first Windows 11 desktop assistant built with Python 3.12+, PySide6, FastAPI, SQLite, and the official Google Gen AI Python SDK. The desktop client currently supports **Gemini only**. Its local FastAPI adapter is separate from the UI; chat messages from the desktop window do not pass through that adapter.
+NEXUS AI is a Windows-focused desktop assistant built with Python 3.12+, PySide6, SQLite, and pluggable AI-provider adapters. This repository is under active development; it is **not represented as production-ready**. Review the privacy, trust, and platform limitations below before enabling integrations or plugins.
 
-## Implemented capabilities
+## Implementation status
 
-- **Desktop chat:** PySide6 chat window, persistent session list/search/rename/delete, message input, loading/error state, streamed Gemini text, Stop/Cancel, tray controls, and settings.
-- **Quick access:** Windows `RegisterHotKey` toggles a frameless, top-centered command palette (default `Alt+Space`) with inline streamed replies and an Open in Full Chat action. A second global hotkey (default `Ctrl+Shift+N`) captures selected text into a cursor-positioned action popup with Translate (Persian/Turkish/English), Fix & Polish, three-bullet Summary, and Explain Simply. Quick-action model calls are text-only: they receive no conversation history or saved facts, and the orchestrator disables tool declarations and refuses any function-call response, so they cannot trigger desktop tools or screenshots. The popup snapshots Qt-exposed clipboard formats, temporarily places a marker before sending Ctrl+C, then restores the previous formats; selection capture is bounded by an event-driven timeout. Copy explicitly replaces clipboard contents with the result.
-- **Safe message rendering:** Markdown is sanitized using an HTML allowlist; untrusted HTML and remote images are removed, and links are restricted before opening.
-- **Text-first screen context:** the assistant can read the active window title, process and accessible UI Automation text before asking to capture an image. UIA text is capped at 4,000 characters and has a timeout/fallback.
-- **On-demand screenshots:** active window, primary monitor, or all monitors; image width capped at 1,280 pixels; WebP quality 70; per-chat perceptual deduplication. Capture is permission-gated and does not poll continuously.
-- **Windows tools:** list visible windows, focus/close a title-matched window, launch a fixed allowlist of installed applications, and perform named-control UIA click/type/limited-key actions. UI interaction, screen capture, launch, close, clipboard access, and URL opening use the central permission manager. Unknown tools and invalid JSON-schema arguments are rejected.
-- **Gemini requests:** structured function calling, context limits, streamed responses, per-request timeouts, bounded retries for transient transport/server/rate-limit failures, and safe user-facing errors.
-- **Local memory:** SQLite WAL chat sessions and saved facts, retention limits, legacy JSON import, corruption preservation/reinitialization, and basic lexical fact matching. It is **not semantic/vector memory**. Secret-like values matching common API-key/password patterns are redacted before local message/fact persistence; this is a safeguard, not a guarantee that all secrets can be detected.
-- **Optional voice features:** local faster-whisper speech recognition using the selected/default microphone and Auto/Persian/Turkish/English language settings; Edge TTS speech output. STT/model/audio imports are deferred until use. Edge TTS sends text to its online service; it is not offline synthesis.
-- **Credentials:** Gemini keys are stored in the operating-system credential vault, with `GEMINI_API_KEY` as a retrieval fallback. The local API bearer token is stored in the credential vault separately.
+### Implemented (covered by code and automated tests)
 
-## Architecture
+- PySide6 chat interface, session persistence/search, cancellation, tray controls, settings, sanitized Markdown rendering, and a local authenticated FastAPI adapter.
+- Provider adapters for Google Gemini, OpenAI-compatible APIs, and Ollama; provider selection, optional fast provider, ordered fallback, timeouts, and typed provider errors. Provider availability/configuration depends on credentials and reachable endpoints.
+- Tool registry with JSON Schema argument validation, deny-on-missing-confirmation for `ASK`, central permission policies, and audit records for calls routed through the registry (including unknown-tool attempts).
+- File tools restricted to user-configured roots, with path containment checks and symlink protections; screen capture, Windows window/UIA, clipboard, system, media, URL, and memory tools.
+- User-installed Python plugin inventory and enablement. Plugins are **disabled by default**, and enabling one is explicit. Plugin tools start at `ASK`; disabling unregisters their tools so later registry calls are denied. Plugin controls show source path, statically read version metadata, and load state.
+- Optional clipboard history, **off by default**. When enabled from Settings, plain-text clipboard changes may be retained in a bounded in-memory buffer. The Settings panel shows its state and provides a one-click clear action. Disabling it clears the buffer and stops future collection. It is not written to disk.
+- SQLite conversation/fact storage, credential-pattern redaction, bounded audit argument sanitization, and CSV-formula guarding.
+- Voice activity detection utilities, local faster-whisper speech recognition, and Edge TTS integration. Voice behavior depends on device, model, and online service availability.
 
-```text
-PySide6 UI ── Qt signals/slots ── background worker ── shared asyncio runtime
-                                                       ├─ Gemini provider
-                                                       ├─ AI orchestrator ── validated tool registry
-                                                       ├─ SQLite memory
-                                                       └─ authenticated loopback FastAPI adapter
-```
+“Implemented” describes repository behavior and automated test coverage; it does not mean every Windows device, provider, or adversarial input has been independently validated.
 
-The desktop application does not use an HTTP client to talk to its own backend. The API is for explicitly authorized local integrations and is protected by a bearer token; `/health` is public. The backend starts only when a local API token can be securely loaded/stored. It binds to `127.0.0.1` by default. WebSocket requests require the token and non-loopback browser origins are rejected.
+### Partial / requires environment-specific validation
 
-### Repository map
+- Windows UI Automation, native clipboard behavior, global hotkeys, audio devices, OS credential storage, COM integrations, and the packaged executable require testing on supported Windows hardware. CI compilation/package success is not hardware validation.
+- Provider tests use mocks for request/error cases. Real credentials, billing/quota behavior, provider-specific response variations, and local Ollama configuration must be checked by the operator.
+- Secret detection is heuristic. It reduces accidental persistence of common credential formats but cannot recognize every secret.
+- File containment tests cover selected traversal/symlink cases; they do not prove race-free behavior against concurrent filesystem mutation or every reparse-point/archive edge case.
+- The audit trail covers registry dispatch attempts. It is not a complete tamper-proof system audit, and operations performed directly outside the registry are not covered. SQLite/database permissions and the local user account remain part of the trust boundary.
 
-```text
-src/nexus/
-  ai/            Provider contract, Gemini SDK implementation, orchestrator, async runtime
-  backend/       Authenticated local FastAPI HTTP/WebSocket adapter
-  integrations/  Lazy STT and TTS integrations
-  memory/        SQLite sessions, messages, saved facts, migration/recovery
-  security/      Central tool permission manager and OS credential vault
-  tools/         Validated Windows, UIA, screen, clipboard, system, URL, and fact tools
-  ui/            PySide6 application, dialogs, and sanitized Markdown renderer
-  config.py      Runtime paths, settings, and rotating application logs
-nexus.spec       PyInstaller Windows application specification
-tests/           Unit/integration tests with mocked external APIs and desktop operations
-```
+### Roadmap / not implemented
+
+- Process-isolated plugin execution with an enforceable capability model. Python plugins currently run in the application process and cannot be safely sandboxed or forcibly stopped.
+- Hardware certification, exhaustive filesystem race/reparse-point testing, formal security review, and a guarantee of complete secret detection or complete audit coverage.
+- Signed plugin distribution, dependency lockfile/SBOM policy, and release signing.
+
+## Providers and network behavior
+
+The provider factory currently includes:
+
+| Adapter | Configuration | Credential/network behavior |
+|---|---|---|
+| Gemini | Model and provider settings in Settings | API key held in the OS credential vault; requests go to Google. |
+| OpenAI-compatible | Base URL, model, provider settings in Settings | API key held in the OS credential vault; requests go to the configured endpoint. Compatibility and endpoint trust vary. |
+| Ollama | Base URL and model in Settings | Uses the configured local/server endpoint; it is not guaranteed to be on the same machine unless configured that way. |
+
+Fallback is attempted for transient provider failures; authentication and invalid-request failures are not silently treated as recoverable. Settings JSON is intended for non-secret configuration, not API keys. Do not put credentials in endpoint URLs, plugin source, issue reports, or logs. Speech recognition runs locally after the selected Whisper model is installed/downloaded; Edge TTS sends speech text to Microsoft's online service. Model download and provider network traffic can occur during normal use.
+
+## Privacy and security boundaries
+
+- **Plugins:** A plugin is arbitrary Python code running in-process with the permissions of the NEXUS AI user. This is **not a security sandbox**. Once enabled, module import code can access files, credentials available to that account, the network, and other process resources without going through NEXUS tools. Tool permission prompts do not constrain arbitrary plugin code. Disabling blocks future registered-tool dispatches, but may not stop code or background work already started; restart the application to fully unload the process. Enable only source code you personally trust. Process isolation is future architecture, not a current protection.
+- **Permissions:** Unknown tools are rejected by the registry; malformed tool arguments fail schema validation. `ASK` fails closed if no UI confirmation callback exists. Power actions (lock, sleep, restart, shutdown) cannot be persistently set to `ALLOW`; confirm them deliberately. A compromised plugin is outside these guarantees.
+- **Clipboard:** Collection is opt-in, off by default, bounded, memory-only, and can be cleared from Settings. Common credential-shaped text and opaque long tokens are filtered, but filtering is not infallible. Avoid enabling this feature on shared or sensitive workstations unless appropriate.
+- **Files:** File tools operate within configured roots and apply canonical path/symlink checks. This is not a complete defense against every filesystem race or platform-specific reparse point. Configure only directories you intend the assistant to access. Archive creation and file organization can alter files and require tool permission.
+- **Audit and memory:** Chat, saved facts, and audit events are stored locally and are not encrypted by NEXUS AI. The audit log is an application record, not a tamper-resistant forensic log. Redaction is best-effort. CSV exports are guarded against common spreadsheet formula injection but should still be handled as untrusted data.
+- **Network/API:** Chat context and any submitted images are sent to the selected model provider. Edge TTS sends text to an online service. The optional local API binds to loopback by default and uses a bearer token; do not expose it on a network interface without separately designing and reviewing authentication, origin, and deployment controls. Treat the copied bearer token as a password.
+- **Credentials:** Provider keys are stored through the operating-system credential vault where available. The vault backend's security depends on the operating system and keyring configuration. Never commit credentials or paste them into logs/reports.
 
 ## Requirements and installation
 
-- Windows 11 (Windows 10 may work but is not the primary target)
-- Python 3.12 or newer
-- Gemini API key from Google AI Studio
-- Microphone and Windows microphone privacy permission for speech input
+- Windows 11 is the primary target; Python 3.12 or newer is required.
+- Provider credentials/endpoints as applicable. Ollama must be installed and serving the configured model if selected.
+- Microphone access is required for voice input; Edge TTS requires network access for speech output.
 
 In PowerShell:
 
@@ -60,42 +69,21 @@ python -m pip install -e ".[dev]"
 python -m nexus.main
 ```
 
-The first launch asks for a Gemini key and stores it in Windows Credential Locker through `keyring`. Alternatively, set `GEMINI_API_KEY` in the process environment before launch. Never put credentials in source files or committed settings.
+The desktop application can configure providers and credentials in Settings. Gemini/OpenAI-compatible credentials are stored through the OS credential-vault integration, not in ordinary settings JSON. Protect the Windows account and machine accordingly.
 
-The default dependency set includes the voice and image packages used by the application; those packages are imported lazily so their native/model startup work is avoided until the relevant feature is used. The first Whisper use may download the selected model and can take substantially longer than application startup.
+## Settings
 
-## Settings and permissions
+Settings include provider selection/fallbacks, voice options, tool policies, allowed file roots, plugin inventory and opt-in controls, clipboard-history opt-in/clear, memory controls, and hotkeys. Clipboard history remains off unless explicitly enabled. Plugin source files are discovered under the application's user-data `plugins` directory; they are not enabled simply because they are present. Enabling a plugin takes effect after restart. Disabling it unregisters its tools immediately and recommends restarting to unload its in-process code.
 
-Open **Settings** in the desktop application to configure the Gemini model, replace the key, set tool policies, edit saved facts, clear chat history, configure voice model/language/microphone/voices, and enable or customize the global quick-access hotkeys. Hotkey syntax uses a modifier plus one key (for example `Alt+Space` or `Ctrl+Shift+N`). Windows conflicts and unavailable registrations are logged and shown in the main window status; they do not block startup. The local API token can be copied from Settings; treat it like a password and send it only in an `Authorization: Bearer <token>` header. It is not written to the settings JSON file.
-
-Permission policies are `ALLOW`, `ASK`, and `DENY`. Sensitive tools default to `ASK`; if approval is required but no UI approval callback exists, execution is denied. The model cannot change its own permission policy. `get_active_window_text` and read-only low-risk tools have explicit defaults; review or change policies in Settings.
-
-## Local data and privacy
-
-Application data and rotating logs are stored under `%LOCALAPPDATA%\NexusAI` (or `~/.nexus_ai` when `LOCALAPPDATA` is unavailable). The SQLite database uses WAL mode. If SQLite reports a corrupt database, the original database and sidecars are preserved with a `.corrupt-*` name and a fresh database is initialized; automatic salvage of corrupt bytes is not claimed. Legacy `memory.json` is migrated only after a successful import and then renamed.
-
-Conversation contents and images used for a request are sent to Google's Gemini API. Speech recognition runs locally after the Whisper model is available. Text-to-speech uses Microsoft's Edge TTS service and sends the spoken text over the network. Local chat history is not encrypted by NEXUS; rely on the Windows account/device protections and use the clear/delete controls when appropriate. Secret-pattern redaction is heuristic and does not replace user care.
+Permission policies are `ALLOW`, `ASK`, and `DENY`. Review them before use. Read-only or low-risk policies may be configured for convenience, but a persistent `ALLOW` is not appropriate for destructive or privacy-sensitive operations. UI confirmation is required for `ASK`; absent or failed confirmation denies execution.
 
 ## Local API
 
-The API is hosted on loopback at `127.0.0.1:8765` by default:
+The optional FastAPI adapter listens on `127.0.0.1:8765` by default. `/health` is public; chat and WebSocket routes require a bearer token. It is intended for local integrations, not direct public exposure. Confirm the current implementation and token handling in `src/nexus/backend/server.py` before integrating another client. Do not forward this port or bind it to a non-loopback interface without a separate security review.
 
-- `GET /health` — public health/version response.
-- `POST /chat` — requires `Authorization: Bearer <local-token>` and a validated JSON body (`message`, optional `session_id`).
-- `WS /ws` — requires the bearer token, validates message size/shape, and restricts browser origins to loopback.
+## Development and validation
 
-No permissive CORS policy is configured. The desktop chat UI does not call these endpoints. Use a local API client only if you deliberately copy and supply the token. Do not expose this service on a non-loopback interface without adding an appropriate deployment security layer.
-
-Example (PowerShell; paste the token copied from Settings):
-
-```powershell
-$headers = @{ Authorization = "Bearer <local-token>" }
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/chat `
-  -Headers $headers -ContentType "application/json" `
-  -Body '{"message":"Hello"}'
-```
-
-## Tests, lint, and build
+The Windows CI workflow runs the following on Windows/Python 3.12 and packages `dist/NexusAI.exe`:
 
 ```powershell
 python -m compileall -q src tests
@@ -106,21 +94,21 @@ pytest -v
 pyinstaller --clean --noconfirm nexus.spec
 ```
 
-The GitHub Actions workflow runs tests and packaging on Windows/Python 3.12 and uploads `dist/NexusAI.exe` as a build artifact. Reproducible local build command: `python -m pip install -e ".[dev]"` followed by `pyinstaller --clean --noconfirm nexus.spec` in a Windows 11 Python 3.12 environment. A Windows executable must be built and tested on Windows; the Linux sandbox cannot validate native Windows UI Automation or the Windows bootloader.
+Local Linux test results do not validate native Windows UI Automation, COM lifecycle, clipboard ownership, power actions, microphone hardware, or the Windows PyInstaller bootloader. Mocks are not evidence of real hardware behavior. Review CI artifacts and test the packaged executable on a clean Windows machine before release.
 
-## Known limitations
+## Release checklist
 
-- Gemini is the only implemented AI provider; provider selection across vendors is not implemented.
-- Full live Gemini requests, live microphone capture, actual Windows UI Automation, and a Windows executable were not exercised in the Linux unit-test environment. Tests use mocks for remote/network and desktop actions.
-- UIA cannot reliably inspect elevated applications or controls that do not expose accessible names. UIA interaction requires a uniquely named visible window and control; it is not arbitrary-coordinate automation.
-- Window visibility, launch paths, packaged app aliases and microphone-device behavior vary by Windows installation. The app does not run arbitrary shell commands.
-- Global hotkeys and selected-text capture use Windows `RegisterHotKey` and `Ctrl+C`; they are unavailable off Windows and may conflict with OS-reserved or other application hotkeys. The popup reports conflicts without blocking startup. Clipboard restoration covers MIME formats exposed by Qt; applications using private/nonstandard clipboard ownership may not restore identically. Some apps (especially elevated or protected windows) block copy automation.
-- STT language/model accuracy and TTS voice availability depend on the selected model/service and were not acoustically validated for every language/device.
-- Memory relevance is keyword overlap over saved facts; there are no embeddings, semantic retrieval, or automatic long-term summarization.
-- In this sandbox the test suite ran under Python 3.11.2 (below the declared Python 3.12 minimum), and four Qt UI import tests were skipped because the host lacks `libGL.so.1`. Validate the complete app on the supported Windows runtime before release.
+- [ ] Review every diff and dependency change; inspect dependency licenses and security advisories.
+- [ ] Resolve project licensing: this repository currently has no top-level `LICENSE` file; do not redistribute until the intended license is documented.
+- [ ] Run compileall, Ruff lint/format, mypy, and the full `pytest -v` suite on the supported Python version.
+- [ ] Build with PyInstaller on Windows and run startup/shutdown smoke tests on a clean supported Windows machine.
+- [ ] Exercise provider switching, failure/fallback behavior, and credential non-disclosure using independent test configurations; verify live endpoint behavior only with authorized credentials.
+- [ ] Review tool permission policy and file-root configuration; test power-action confirmation and missing-confirmation fail-closed behavior.
+- [ ] Review clipboard opt-in, indicator, immediate disable/clear behavior, and sensitive-text filtering.
+- [ ] Review plugin source and dependencies before enabling; confirm the in-process/no-sandbox warning is visible.
+- [ ] Check logs, settings, audit database, exports, and crash reports for secrets or personal data.
+- [ ] Confirm privacy/network disclosures, version, license, provenance, and release artifacts; do not claim hardware tests that were not performed.
 
-## Roadmap
+## License and dependencies
 
-- Add additional provider implementations behind `BaseAIProvider`.
-- Add stronger permission audit history, backup/restore controls, and configurable local API lifecycle.
-- Evaluate optional semantic memory and improve Windows end-to-end UI/audio test coverage.
+No top-level `LICENSE` file is present in the repository at the time of this review. The project license and redistribution terms are therefore unresolved. Dependency version constraints are ranges rather than a fully pinned lockfile; review transitive dependency licenses and advisories for each release.
