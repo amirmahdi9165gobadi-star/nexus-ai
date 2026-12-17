@@ -59,17 +59,37 @@ Fallback is attempted for transient provider failures; authentication and invali
 - Provider credentials/endpoints as applicable. Ollama must be installed and serving the configured model if selected.
 - Microphone access is required for voice input; Edge TTS requires network access for speech output.
 
-In PowerShell:
+### Development install (one command)
+
+Clone the repository and open PowerShell in its root. Install Python 3.12 and the Python Launcher first, then run:
 
 ```powershell
-py -3.12 -m venv .venv
-.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
-python -m nexus.main
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-dev.ps1
 ```
 
-The desktop application can configure providers and credentials in Settings. Gemini/OpenAI-compatible credentials are stored through the OS credential-vault integration, not in ordinary settings JSON. Protect the Windows account and machine accordingly.
+The script creates `.venv`, verifies Python 3.12+, installs the editable project and development extras, and stops with an actionable error if a step fails. Launch the app with:
+
+```powershell
+.\.venv\Scripts\python.exe -m nexus.main
+```
+
+Build the Windows single-file executable from a Windows machine with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
+```
+
+The script invokes the checked-in PyInstaller spec, verifies that `dist\\NexusAI.exe` exists and has an `MZ` header, and prints its size and SHA-256. That header check is not a launch or code-signature test. The CI workflow builds the same executable and uploads it as `NexusAI-windows-x64`. Dependency ranges are not locked, so rebuilds are operationally repeatable but not guaranteed bit-for-bit reproducible.
+
+The repository currently has no MSI/MSIX installer or signed release installer. For portable use, copy `dist\\NexusAI.exe` to a user-writable folder and start it there. The executable is built from application/dependency code; API keys are not build inputs. Gemini and OpenAI-compatible credentials are requested at runtime and stored through the OS credential-vault integration, not in ordinary settings JSON. No API key should be placed in source, settings, or build environment variables (except the documented optional `GEMINI_API_KEY` retrieval fallback). Protect the Windows account and machine accordingly.
+
+### Uninstall and user data
+
+Quit NEXUS AI using the tray menu's **Quit completely** action (closing the main window hides it to the tray). Delete the copied `NexusAI.exe` for portable deployment. For a development checkout, delete `.venv`, `build`, and `dist` as needed; these are not application user data.
+
+Settings, SQLite conversation/fact database, audit database, logs, permissions, and plugins are stored under `%LOCALAPPDATA%\\NexusAI` when `LOCALAPPDATA` is set (otherwise `~/.nexus_ai`). They persist after deleting the executable. Back up data you want to keep, then remove the app-data directory only if you intend to erase it. Credentials are stored separately by the operating-system credential vault under service `NexusAI_Desktop_Assistant`; remove the NEXUS AI provider/local-API entries through Windows Credential Manager if you want those removed too. Do not remove shared Python or system components as part of uninstall.
+
+The manual Windows provider and desktop acceptance checklist is in [`docs/WINDOWS_UAT.md`](docs/WINDOWS_UAT.md).
 
 ## Settings
 
