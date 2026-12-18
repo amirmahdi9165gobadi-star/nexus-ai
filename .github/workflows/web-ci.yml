@@ -1,0 +1,46 @@
+name: Web CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat/web-deployment
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install ruff pytest fastapi "uvicorn[standard]" pydantic pydantic-settings httpx google-genai
+
+      - name: Run ruff
+        run: ruff check web_backend tests/test_web_api.py
+
+      - name: Run pytest
+        run: pytest tests/test_web_api.py -v
+
+  docker-build:
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        run: docker build -t nexus-ai-web:ci .
